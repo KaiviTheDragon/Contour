@@ -7,7 +7,8 @@ from PySide6.QtWidgets import QMessageBox
 from contour import __version__
 from contour.config import DATA
 from contour.system.autostart import startup
-from contour.ui.widgets import add, box, btn, card, check, head, note, row
+from contour.ui.style import ACC
+from contour.ui.widgets import add, box, btn, card, check, head, label, note, row
 
 
 class OptionsPage:
@@ -23,6 +24,11 @@ class OptionsPage:
             except OSError as err:
                 QMessageBox.warning(self, "Автозапуск", str(err))
 
+        def discord(v):
+            self.option("discord", v)
+            self.syncDiscord()
+
+        self.discordState = label("", 13, ACC)
         return add(
             box(),
             card(
@@ -40,6 +46,13 @@ class OptionsPage:
                 ),
                 note(
                     "Настройки сохраняются автоматически. Для завершения работы используйте меню значка в трее."
+                ),
+            ),
+            card(
+                row(head("Discord"), 1, self.discordState),
+                check("Показывать в профиле, чем вы заняты", self.cfg.get("discord", False), discord),
+                note(
+                    "Видны название редактора, время, число штрихов, путь пера, модель и разметка. Имена файлов и другие программы не передаются."
                 ),
             ),
             card(

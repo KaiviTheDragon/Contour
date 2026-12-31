@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import hid
+import win32api
 import win32gui
 import win32process
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt, QTimer
@@ -30,13 +31,16 @@ from contour.core.assist import held
 from contour.core.device import LOWER, RANGE, TIP, UPPER, load_devices, open_first
 from contour.core.geometry import adjust, project
 from contour.core.pen_response import raw_pressure
+from contour.core.presence import CANVAS, NAMES, Presence
 from contour.outputs import krita
+from contour.system import discord
 from contour.system.displays import screens
 from contour.system.journal import Journal
 from contour.system.shortcuts import EDITORS, EditorKeys, executable
-from contour.ui.figures import FigureLayer
+from contour.ui.figures import BODIES, BODY, HEAD, HEADS, KINDS, FigureLayer
 from contour.ui.figures import load as load_figure
 from contour.ui.follow import Follower, local
+from contour.ui.guides import KINDS as GUIDES
 from contour.ui.guides import Guides
 from contour.ui.guides import load as load_guides
 from contour.ui.pages.assist import AssistPage
@@ -54,6 +58,7 @@ from contour.ui.widgets import add, box, btn, card, check, combo, icon, label, r
 from contour.ui.workshop import Workshop
 
 PEN, LOG, ASSISTANTS = 7, 8, 9  # Page numbers.
+DISCORD = {0: CANVAS, 3: "calibration", PEN: "pen", ASSISTANTS: "assist"}  # Scenes of the pages.
 BUTTONS = [f"Кнопка {i}" for i in range(1, 9)] + ["Ближняя", "Дальняя", "Торец"]
 
 
@@ -126,6 +131,8 @@ class MainWindow(
         self.saveTimer = QTimer(self)
         self.saveTimer.setSingleShot(True)
         self.saveTimer.timeout.connect(self.save)
+        self.presence = Presence()
+        self.discord = None
         self.shell = box(True, 0)
         self.setLayout(self.shell)
         self.resize(1130, 790)
@@ -158,6 +165,7 @@ class MainWindow(
         self.kritaTimer = QTimer(self)
         self.kritaTimer.timeout.connect(self.syncKrita)
         self.kritaTimer.timeout.connect(self.syncCanvas)
+        self.kritaTimer.timeout.connect(self.syncDiscord)
         self.kritaTimer.timeout.connect(lambda: self.syncJournal() if self.index == LOG else None)
         self.kritaTimer.start(900)
         self.syncKrita()
@@ -403,6 +411,51 @@ class MainWindow(
         except Exception:
             return
 
+    def inFront(self):
+        """Return the known editor or the part of Contour that is in front."""
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return None
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != os.getpid():
+            name = executable(hwnd)
+            return name if name in NAMES else None
+        if self.overlay:
+            return "calibration"
+        if self.figureEditor and self.figureEditor.isActiveWindow():
+            return "pose"
+        return DISCORD.get(self.index, "setup")
+
+    def syncDiscord(self):
+        """Start or stop the Discord status and tell it what is going on."""
+        if self.testing:
+            return
+        if not self.cfg.get("discord", False):
+            if self.discord:
+                self.discord.stop()
+                self.discord = None
+                self.presence = Presence()
+            self.discordState.setText(discord.OFF)
+            return
+        if not self.discord:
+            self.discord = discord.Link()
+            self.discord.start()
+        try:
+            front = self.inFront()
+        except win32gui.error:  # The window closed in the meantime.
+            front = None
+        idle = ((win32api.GetTickCount() - win32api.GetLastInputInfo()) & 0xFFFFFFFF) / 1000
+        f, model = self.figure, ""
+        if f["on"]:
+            model = KINDS[f["kind"]].lower()
+            if f["kind"] in (HEAD, BODY):
+                model += " · " + (HEADS[f["head"]] if f["kind"] == HEAD else BODIES[f["body"]]).lower()
+        guide = GUIDES[self.guide["kind"]].lower() if self.guide["on"] else ""
+        tablet = self.device.name if self.dev else ""
+        self.discord.show(
+            self.presence.update(time.monotonic(), time.time(), front, idle, model, guide, tablet)
+        )
+        self.discordState.setText(self.discord.state)
+
     def native(self):
         try:
             panel = Path(self.device.control_panel)
@@ -512,6 +565,14 @@ class MainWindow(
             contact = bool(flags & (TIP | RANGE) == TIP | RANGE and p)
             self.penButtons(flags & (LOWER | UPPER) if flags & RANGE else 0, self.tipDown or contact)
             self.tipDown = contact
+            if self.discord:
+                size = self.qscreen().physicalSize()
+                self.presence.pen(
+                    self.penTime,
+                    contact,
+                    x / self.device.max_x * size.width(),
+                    y / self.device.max_y * size.height(),
+                )
             self.onPoint(flags, x, y, p)
 
     def penButtons(self, mask, drawing=False):
