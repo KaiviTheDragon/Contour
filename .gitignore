@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Contour: личные настройки и временные файлы
+/contour.json
+/calibration.json
+/krita-status.json
+/contour.lock
+/*.tmp
+# Снимки, которые создаёт contour.py --test
+/ui[0-9].png
+# Модуль hidapi нужен расширению Krita
+!/pykrita/contour_pen/hid*.pyd

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=contour_pen
+X-Python-2-Compatible=false
+Name=Contour Pen
+Comment=Apply Contour pen settings to tablet strokes on the Krita canvas
+Comment[ru]=Обработка нажима и стабилизация штрихов Contour на холсте Krita
