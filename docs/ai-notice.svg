@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="150" viewBox="0 0 1000 150" role="img" aria-label="Проект создан с помощью ИИ. Это инструмент: он помогает рисовать, а не рисует за вас.">
+  <rect x="2" y="2" width="996" height="146" rx="14" fill="#fff1f0" stroke="#d1121f" stroke-width="4"/>
+  <g fill="#d1121f" font-family="'Segoe UI', Arial, sans-serif" text-anchor="middle">
+    <text x="500" y="67" font-size="42" font-weight="800">ПРОЕКТ СОЗДАН С ПОМОЩЬЮ ИИ</text>
+    <text x="500" y="116" font-size="27" font-weight="600">Это инструмент: он помогает рисовать, а не рисует за вас</text>
+  </g>
+</svg>

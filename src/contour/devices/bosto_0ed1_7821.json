@@ -1,0 +1,22 @@
+{
+  "name": "Bosto",
+  "vid": "0ED1",
+  "pid": "7821",
+  "usage_page": "FF02",
+  "report_length": 17,
+  "max_x": 17920,
+  "max_y": 10240,
+  "max_pressure": 8192,
+  "pen": {
+    "header": "ee010a01",
+    "offset": 4,
+    "tip": 1,
+    "in_range": 16,
+    "lower_button": 32,
+    "upper_button": 2,
+    "ghost_pressure": 8191
+  },
+  "buttons": {"header": "ee010804", "offset": 7},
+  "monitor_hint": "ROW0123",
+  "control_panel": "C:\\Program Files\\BostoTabletDriver\\BostoCfgTool.exe"
+}

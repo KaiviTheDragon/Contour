@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contour-pen"
+description = "Pen response, calibration and per-app shortcuts for graphics tablets on Windows"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+dependencies = ["PySide6>=6.6", "hidapi>=0.14", "pywin32", "numpy>=1.24"]
+
+[project.optional-dependencies]
+build = ["nuitka", "ordered-set", "zstandard"]
+dev = ["ruff"]
+
+[project.gui-scripts]
+contour = "contour.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+contour = ["devices/*.json"]
+
+[tool.setuptools.dynamic]
+version = { attr = "contour.__version__" }
+
+[tool.ruff]
+line-length = 110
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
