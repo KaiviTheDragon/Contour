@@ -13,6 +13,7 @@ DATA = Path(os.environ["APPDATA"]) / "Contour"
 CONFIG = DATA / "contour.json"
 CALIBRATION = DATA / "calibration.json"
 KRITA_STATUS = DATA / "krita-status.json"
+DRAWING = DATA / "drawing-day.json"
 JOURNAL = DATA / "logs"
 LOCK = DATA / "contour.lock"
 

@@ -25,12 +25,12 @@ from PySide6.QtWidgets import (
 )
 
 from contour import __version__
-from contour.config import CALIBRATION, CONFIG, DEFAULT, DEVICES, JOURNAL, read, write
+from contour.config import CALIBRATION, CONFIG, DEFAULT, DEVICES, DRAWING, JOURNAL, read, write
 from contour.core.assist import DEFAULTS as ASSIST
 from contour.core.assist import held
 from contour.core.device import LOWER, RANGE, TIP, UPPER, load_devices, open_first
 from contour.core.geometry import adjust, project
-from contour.core.pen_response import raw_pressure
+from contour.core.pen_response import RAW_MAX, raw_pressure
 from contour.core.presence import CANVAS, NAMES, Presence
 from contour.outputs import krita
 from contour.system import discord
@@ -131,7 +131,8 @@ class MainWindow(
         self.saveTimer = QTimer(self)
         self.saveTimer.setSingleShot(True)
         self.saveTimer.timeout.connect(self.save)
-        self.presence = Presence()
+        self.presence = Presence(None if testing else read(DRAWING))
+        self.dayTime = 0
         self.discord = None
         self.shell = box(True, 0)
         self.setLayout(self.shell)
@@ -243,6 +244,8 @@ class MainWindow(
             self.name = self.initial.get("current", "Общий")
             self.display = self.initial.get("screen", self.display)
         self.save()
+        if self.discord:
+            self.saveDay()
         if self.dev:
             self.dev.close()
         self.journal.pen_up()
@@ -433,7 +436,8 @@ class MainWindow(
             if self.discord:
                 self.discord.stop()
                 self.discord = None
-                self.presence = Presence()
+                self.saveDay()
+                self.presence = Presence(self.presence.day)
             self.discordState.setText(discord.OFF)
             return
         if not self.discord:
@@ -455,6 +459,18 @@ class MainWindow(
             self.presence.update(time.monotonic(), time.time(), front, idle, model, guide, tablet)
         )
         self.discordState.setText(self.discord.state)
+        if time.monotonic() - self.dayTime > 60:
+            self.saveDay()
+
+    def saveDay(self):
+        """Keep the counters of today for the next start."""
+        self.dayTime = time.monotonic()
+        if self.testing or not self.presence.day["date"]:
+            return
+        try:
+            write(DRAWING, self.presence.day)
+        except OSError as err:
+            self.journal.write(f"Ошибка сохранения счётчиков: {err}")
 
     def native(self):
         try:
@@ -515,6 +531,8 @@ class MainWindow(
                         self.forwardStatus.setText(f"{exe}   ·   {name}   →   прямая линия")
                         return
                     result = self.editor.press(index, hwnd, profile["keys"][index])
+                    if result == "Ctrl+Z":
+                        self.presence.undo()
                     self.buttonInfo.setText(f"{name} · {result}")
                     self.journal.write(f"{name} нажата: {exe} → {result}")
                     self.forwardStatus.setText(f"{exe}   ·   {name}   →   {result}")
@@ -572,6 +590,7 @@ class MainWindow(
                     contact,
                     x / self.device.max_x * size.width(),
                     y / self.device.max_y * size.height(),
+                    p / RAW_MAX,
                 )
             self.onPoint(flags, x, y, p)
 

@@ -15,7 +15,22 @@ sys.path.insert(0, str(ROOT / "src"))
 import win32file
 import win32pipe
 
-from contour.core.presence import ART, AWAY, DRAWING, HIDE, HOLD, NAMES, SCENES, Presence, distance, strokes
+from contour.core.presence import (
+    ART,
+    AWAY,
+    DRAWING,
+    FAST,
+    HIDE,
+    HOLD,
+    NAMES,
+    SCENES,
+    VERSION,
+    Presence,
+    distance,
+    duration,
+    load_day,
+    strokes,
+)
 from contour.system import discord
 from contour.system.shortcuts import EDITORS
 
@@ -44,10 +59,45 @@ class Scenes(unittest.TestCase):
 
     def test_facts_take_turns(self):
         seen = set()
-        for now in range(0, 200, 5):
-            self.p.pen(now, True, now * 10, 0)
+        for now in range(0, 400, 5):
+            self.p.pen(now, True, now * 10, 0, 0.5)
+            self.p.pen(now, False, 0, 0)
             seen.add(self.update(now, model="голова · волк", guide="трети")["assets"]["large_image"])
-        self.assertEqual(seen, {f"{ART}{n}.png" for n in ("draw", "model", "guides")})
+        self.assertEqual(seen, {f"{ART}{n}.png{VERSION}" for n in ("draw", "model", "guides", "curve")})
+
+    def test_counters(self):
+        self.update(0)
+        for i in range(FAST):  # A stroke of 10 cm every second.
+            self.p.pen(i, True, 0, 0, 0.5)
+            self.p.pen(i + 0.5, True, 100, 0, 0.5)
+            self.p.pen(i + 0.6, False, 0, 0)
+        self.p.undo()
+        self.assertEqual((self.p.count, self.p.length, self.p.longest), (FAST, FAST * 100, 100))
+        self.assertAlmostEqual(self.p.seconds, FAST - 0.5)
+        self.assertAlmostEqual(self.p.touching, FAST * 0.5)
+        self.assertEqual(self.update(FAST)["details"], "Увлечённо рисует в Krita")
+        self.p.length = 31_000
+        lines = [text for _, text in self.p.facts(FAST, "", "")]
+        for text in ("Темп: 40 штрихов в минуту", "Путь пера длиннее синего кита", "Средний нажим 50%", "1 отмена за сеанс"):
+            self.assertIn(text, lines)
+        self.assertEqual(self.p.pace(FAST + 200), 0)
+
+    def test_days(self):
+        day = 86400
+        p = Presence()
+        for n in (10, 11, 13):
+            p.update(n * day, n * day + day / 2, "krita.exe")
+            p.pen(n * day, True, 0, 0)
+            p.pen(n * day + 1, False, 0, 0)
+            self.assertEqual((p.day["strokes"], p.day["streak"]), (1, 2 if n == 11 else 1))
+        p.pen(13 * day + 2, True, 0, 0)
+        again = Presence(json.loads(json.dumps(p.day)))
+        again.update(0, 13 * day + day / 2, "krita.exe")
+        self.assertEqual(again.day["strokes"], 2)
+        self.assertEqual(again.totals(""), ["За сегодня 2 штриха"])
+        self.assertEqual(duration(4830), "1 ч 20 мин")
+        for bad in (None, [], {"date": 5}, {"date": "x", "seconds": "a"}, {"date": "x", "seconds": float("nan")}):
+            self.assertEqual(load_day(bad)["date"], "")
 
     def test_break_and_hiding(self):
         self.assertIsNone(self.update(0, None))
@@ -69,7 +119,7 @@ class Scenes(unittest.TestCase):
             for text in (activity["details"], activity["state"]):
                 self.assertTrue(2 <= len(text) <= 128)
             for key in ("large_image", "small_image"):
-                name = activity["assets"][key].removeprefix(ART)
+                name = activity["assets"][key].removeprefix(ART).removesuffix(VERSION)
                 self.assertTrue((ROOT / "docs" / "discord" / name).is_file(), name)
 
 
