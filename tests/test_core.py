@@ -14,22 +14,21 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 
 from install_krita import enable
-
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QTransform
 
 from contour import config
-from contour.core import editing, fitting, posing, skeleton
+from contour.core import editing, fitting, posing, shading, skeleton
 from contour.core.assist import DEFAULTS as ASSIST
 from contour.core.assist import StraightLine, held, options
 from contour.core.canvas_link import CanvasLink
 from contour.core.device import LOWER, RANGE, TIP, UPPER, Device, load_devices
 from contour.core.figures import Rotation, build, handles, view
-from contour.core.hidden import Ball, Cone, Hull, Slab, visible
 from contour.core.geometry import adjust, fit, project
+from contour.core.hidden import Ball, Cone, Hull, Slab, visible
 from contour.core.pen_response import blend, resolve
 from contour.system.journal import Journal
-from contour.ui import figures, follow, guides
+from contour.ui import drawing, figures, follow, guides, motion, workshop
 
 BOSTO = config.DEVICES / "bosto_0ed1_7821.json"
 
@@ -379,7 +378,7 @@ class FiguresTest(unittest.TestCase):
                 for value in (0, 50, 100):
                     f["custom"] = editing.mouth(f, open=value)
                     places.append(handles(f)["chin"][1])
-                    self.assertTrue(figures.Drawing(f).lines)
+                    self.assertTrue(drawing.Drawing(f).lines)
                     self.assertEqual(figures.load(json.loads(json.dumps(f)))["custom"], f["custom"])
                 self.assertEqual(places, sorted(places))
                 self.assertGreater(places[2] - places[0], 0.2)
@@ -470,12 +469,146 @@ class FiguresTest(unittest.TestCase):
                 moved = skeleton.solve(g).forms[name]
                 self.assertLess(math.dist(moved.base, forms[name].base), 0.03, f"{head} {name}")
                 self.assertGreater(math.dist(moved.place, forms[name].place), 0.05, f"{head} {name}")
-                shown = [str([p for line in figures.Drawing(h).lines for p in line[0]]) for h in (f, g)]
+                shown = [str([p for line in drawing.Drawing(h).lines for p in line[0]]) for h in (f, g)]
                 self.assertTrue(shown[0] != shown[1], f"{head} {name}")
         # Both sides of the muzzle always have the same width.
         g = dict(f, custom=editing.shape(f, "padR", (0.1, 0, 0)))
         forms = skeleton.solve(g).forms
         self.assertAlmostEqual(forms["padR"].place[0], -forms["padL"].place[0])
+
+    def test_landmarks_of_the_body_change_the_model(self):
+        """Muscles, joints, lids and fur: each point has a name, moves and can be taken back."""
+        from contour.ui.parts import ZONES, in_zone, title
+
+        for body, head in enumerate((0, 1, 5, 2, 5)):
+            f = self.figure(kind=1, body=body, head=head, yaw=40, detail=True)
+            forms = skeleton.solve(f).forms
+            names = [title(f, n) for n in handles(f)]
+            self.assertEqual(len(set(names)), len(names), sorted(names))
+            self.assertFalse(any(n.split(" ·")[0].isascii() for n in names), names)
+            new = ["loin", "groin", "neckFront", "neckBack", "ribR", "flankR", "haunchR", "lidInR", "lidTopR"]
+            new += [n + "R" for n in (*skeleton.MUSCLES, *skeleton.JOINTS)]
+            new += [] if body in skeleton.FERALS else ["pecR"]
+            new += ["tuftR", "tuftLowR"] if head in skeleton.FUR else []
+            self.assertLessEqual(set(new), set(forms))
+            usual = str([p for line in build(f).lines for p in line[0]] + build(f).solids)
+            for name in new:
+                way = tuple(0.12 * v for v in forms[name].out)
+                g = dict(f, custom=editing.shape(f, name, way, mirror=True))
+                now = str([p for line in build(g).lines for p in line[0]] + build(g).solids)
+                self.assertNotEqual(usual, now, (body, name))
+                other = editing.twin(name)
+                if other:
+                    one, two = (skeleton.solve(g).forms[n].place for n in (name, other))
+                    self.assertAlmostEqual(one[0], -two[0], places=3, msg=name)
+                self.assertEqual(editing.reset(g, name, mirror=True), {})
+            for name in handles(f):  # Every point can be found in some group.
+                self.assertTrue(any(in_zone(name, zone) for zone in range(1, len(ZONES))), name)
+
+    def test_landmarks_turn_with_the_limb(self):
+        """A pulled calf stays behind the shin in every ready pose."""
+        for body in range(5):
+            f = self.figure(kind=1, body=body)
+            f["custom"] = editing.shape(f, "calfR", (0, -0.05, 0))
+            for name in skeleton.presets(body):
+                s = skeleton.solve(dict(f, custom=editing.preset(f, name)))
+                form = s.forms["calfR"]
+                along = skeleton.unit(skeleton.plus(s.joints["ankleR"], s.joints["kneeR"], -1))
+                self.assertAlmostEqual(abs(skeleton.dot(form.axes[2], along)), 1, places=5)
+                knee = skeleton.plus(s.joints["kneeR"], s.joints["hipR"], -1)
+                way = skeleton.plus(s.joints["ankleR"], s.joints["hipR"], -1)
+                bend = skeleton.plus(knee, way, -skeleton.dot(knee, way) / skeleton.dot(way, way))
+                if skeleton.dot(bend, bend) > 0.003:
+                    self.assertLess(skeleton.dot(form.world(form.out), bend), 0, (body, name))
+
+    def test_turning_keeps_the_geometry(self):
+        """Lines of a turned scene are the same as of a scene turned point by point."""
+        for model in (dict(kind=0, head=2), dict(kind=1, body=4, head=5)):
+            f = self.figure(**model)
+            a, b = (sum(len(line) for line, *_ in build(dict(f, yaw=yaw)).lines) for yaw in (0, 180))
+            self.assertTrue(a and b)
+            full, quick = (drawing.Drawing(dict(f, yaw=33), fast).box for fast in (False, True))
+            self.assertLess((full.center() - quick.center()).manhattanLength(), 0.02)
+            self.assertLess(abs(full.width() - quick.width()) + abs(full.height() - quick.height()), 0.04)
+
+    def test_every_point_shows_what_it_moves(self):
+        """The glow is what really changes: a hand takes the arm, not the head or a leg."""
+        f = self.figure(kind=1, body=1, head=1, yaw=30, detail=True)
+        shop = workshop.Workshop(f)
+        for name in handles(f):
+            self.assertTrue(shop.reaction(name, f)[0], name)
+        s = skeleton.solve(f)
+
+        def box(name):
+            return drawing.Glow(shop.reaction(name, f)[0], f).box
+
+        def spot(name):
+            x, y = handles(f)[name]
+            return QPointF(x, y)
+
+        arm = box("handR")
+        self.assertTrue(arm.contains(spot("elbowR")))
+        self.assertFalse(arm.contains(spot("gaze")) or arm.contains(spot("kneeR")))
+        self.assertLess(box("cheekR").height(), 0.5 * s.scale * 2)
+        shop.whole = False
+        self.assertLess(box("handR").height(), arm.height() / 2)
+        # Forms of a pair move together only if asked.
+        self.assertTrue(shop.reaction("cheekR", f)[1])
+        shop.mirror = False
+        self.assertFalse(shop.reaction("cheekR", f)[1])
+        self.assertEqual(f["custom"], {})  # Trying does not change the model.
+
+    def test_drag_is_one_step_and_can_be_taken_back(self):
+        f = self.figure(kind=1, body=1, head=1)
+        shop = workshop.Workshop(f)
+        shop.preset("Сидит")
+        sitting, steps = f["custom"], len(shop.history)
+        for keep in (False, True):
+            shop.hold()
+            for i in range(3):
+                shop.drag("handR", (0.3 + i / 10, 0.1), (0.1, 0))
+                shop.last -= 5  # Slow hands.
+            self.assertNotEqual(f["custom"], sitting)
+            shop.drop(keep)
+            self.assertEqual(len(shop.history), steps + keep)
+            self.assertEqual(f["custom"] == sitting, not keep)
+        shop.undo()
+        self.assertEqual(f["custom"], sitting)
+
+    def test_filling_agrees_with_the_outline(self):
+        for model in (dict(kind=0, head=2), dict(kind=1, body=4, head=5)):
+            f = self.figure(**model)
+            picture = drawing.Drawing(f)
+            for look in (shading.SOFT, shading.TONES):
+                image, box = picture.filled(look, picture.box, 200, True)
+                self.assertEqual(image.pixelColor(0, 0).alpha(), 0)
+                filled = sum(
+                    image.pixelColor(x, y).alpha() == 255
+                    for x in range(0, image.width(), 4)
+                    for y in range(0, image.height(), 4)
+                )
+                self.assertGreater(filled, 50)
+                self.assertLess(abs(box.center().x() - picture.box.center().x()), 0.03)
+        # The nearest ball wins.
+        balls = [(i, Ball((0, 0, z), ((1, 0, 0), (0, 1, 0), (0, 0, 1)))) for i, z in ((1, 0), (2, 3))]
+        for shapes in (balls, balls[::-1]):
+            depth, part = shading.surface(shapes, 0, 0, 1, 1, 1)
+            self.assertEqual((round(float(depth[0, 0]), 6), int(part[0, 0])), (4, 2))
+
+    def test_way_between_poses(self):
+        a = self.figure(kind=1, body=1, head=1, yaw=170)
+        c = dict(a, yaw=-170, custom=editing.preset(a, "Сидит"))
+        for t, end in ((0, a), (1, c)):
+            g, s = skeleton.solve(motion.blend(a, c, t)).joints, skeleton.solve(end).joints
+            self.assertLess(max(math.dist(g[n], s[n]) for n in s), 0.01)
+        self.assertEqual(motion.blend(a, c, 0.5)["yaw"] % 360, 180)  # The short way around.
+
+    def test_assembly_ends_with_the_model(self):
+        picture = drawing.Drawing(self.figure(kind=1, body=1, head=1))
+        plain = QTransform()
+        counts = [len(drawing.assemble(picture, plain, t)[0]) for t in (0, 0.3, 0.6, 0.999)]
+        self.assertEqual(counts, sorted(counts))
+        self.assertEqual((counts[0], counts[-1]), (0, len(picture.lines)))
 
     def test_extreme_forms(self):
         chance = random.Random(3)
@@ -491,7 +624,7 @@ class FiguresTest(unittest.TestCase):
                         f["custom"] = editing.resize(f, name, thickness=chance.choice((20, 100, 300)))
                     f["yaw"] = chance.randint(-180, 180)
                     numbers = [
-                        v for line in figures.Drawing(f).lines for p in line[0] for v in (p.x(), p.y())
+                        v for line in drawing.Drawing(f).lines for p in line[0] for v in (p.x(), p.y())
                     ]
                     self.assertTrue(numbers and all(abs(v) < 9 for v in numbers))
                     self.assertEqual(figures.load(json.loads(json.dumps(f)))["custom"], f["custom"])

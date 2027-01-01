@@ -1,21 +1,22 @@
 """Models over the canvas: drawing, preview and turning them with the pen."""
 
-import json
 import math
 import re
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PySide6.QtCore import QPointF, QRect, QRectF, QSizeF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTransform
 from PySide6.QtWidgets import QMenu, QWidget
 
-from contour.core import editing, hidden, skeleton
-from contour.core.figures import BODY, HEAD, build, points, view
+from contour.core import editing, posing, skeleton
+from contour.core.figures import BODY, HEAD, points, scene, view
 from contour.core.skeleton import PERSON, SCALED, WOLF
+from contour.ui.drawing import GLOW, LINES, SHADES, SHAPE, Glow, bounds, figure_of, paint, render
 from contour.ui.marking import Marking
+from contour.ui.motion import Motion, who
 from contour.ui.overlay import Overlay
-from contour.ui.parts import PartPanel, title
+from contour.ui.parts import ZONES, PartPanel, in_zone, title
 from contour.ui.style import ACC, INK
-from contour.ui.widgets import btn, row
+from contour.ui.widgets import btn, combo, row, tool
 
 KINDS = ["Голова", "Фигура", "Куб", "Цилиндр", "Шар и свет", "Шар с крестом", "Круг с крестом"]
 HEADS = ["Человек", "Волк", "Лиса", "Кошка", "Кролик", "Дракон"]
@@ -34,6 +35,10 @@ DEFAULTS = {
     "follow": True,
     "light": False,
     "detail": False,
+    "zone": 0,  # Which points are shown, see ZONES.
+    "shade": 1,  # How the model looks while it is edited, see SHADES.
+    "solid": False,  # The same look over the canvas, otherwise only lines.
+    "motion": True,
     "kind": 0,
     "opacity": 60,
     "x": 0.5,
@@ -71,6 +76,8 @@ RANGES = {
     "neck": (60, 180),
     "tail": (0, 180),
     "wings": (0, 160),
+    "zone": (0, len(ZONES) - 1),
+    "shade": (0, len(SHADES) - 1),
     "button": (0, 8),
     "edit": (0, 8),
 }
@@ -85,7 +92,7 @@ def load(values):
         if custom is None and isinstance(values.get("poses"), dict):  # Written by 0.11.
             custom = {key: {"pose": pose} for key, pose in values["poses"].items()}
         result["custom"] = skeleton.load_custom(custom)
-        for key in ("on", "follow", "light", "detail"):
+        for key in ("on", "follow", "light", "detail", "solid", "motion"):
             if isinstance(values.get(key), bool):
                 result[key] = values[key]
         for key, (low, high) in RANGES.items():
@@ -113,6 +120,16 @@ def choose_body(body, head):
     return changes
 
 
+def choose_zone(zone):
+    """Return changes that show the points of one part of the body, with its small ones."""
+    return {"zone": zone, "detail": True} if zone else {"zone": 0}
+
+
+def choose_detail(on):
+    """Return changes that show all small points, or only the main ones of the whole body."""
+    return {"detail": True} if on else {"detail": False, "zone": 0}
+
+
 def wrap(angle):
     return round((angle + 180) % 360 - 180, 1)
 
@@ -133,135 +150,6 @@ def same(a, b):
     """Do two matrices put the model in the same place, to about a pixel?"""
     parts = zip((a.m11(), a.m12(), a.m21(), a.m22()), (b.m11(), b.m12(), b.m21(), b.m22()))
     return all(abs(x - y) < 0.2 for x, y in parts) and math.hypot(a.dx() - b.dx(), a.dy() - b.dy()) < 1
-
-
-SHAPE = (
-    "kind",
-    "head",
-    "body",
-    "muzzle",
-    "ears",
-    "horns",
-    "neck",
-    "tail",
-    "wings",
-    "custom",
-    "yaw",
-    "pitch",
-    "roll",
-)
-built = {}
-
-
-def polygon(points):
-    return QPolygonF([QPointF(x, y) for x, y in points])
-
-
-def outline(masks):
-    """Join shapes into one path, a thousand times larger: Qt drops tiny details."""
-    path = QPainterPath()
-    path.setFillRule(Qt.WindingFill)
-    for mask in masks:
-        area = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(mask, mask[1:] + mask[:1]))
-        mx, my = (sum(v) / len(mask) for v in zip(*mask))
-        shape = []
-        for x, y in mask if area > 0 else mask[::-1]:
-            # A hair larger: shapes that only touch leave cracks between them.
-            k = 1000 + 3 / max(math.hypot(x - mx, y - my), 0.003)
-            shape.append((mx * 1000 + (x - mx) * k, my * 1000 + (y - my) * k))
-        path.addPolygon(polygon(shape))
-        path.closeSubpath()
-    return path.simplified()
-
-
-class Drawing:
-    """A built model ready for Qt: only the visible lines, in the model's own units."""
-
-    def __init__(self, f):
-        figure = build(f)
-        self.solid = bool(figure.solids)
-        self.shadow = polygon(figure.shadow)
-        if self.solid:
-            contours = []
-            for i, part in enumerate(figure.parts):
-                for shape in outline(part.masks).toSubpathPolygons() if part.masks else []:
-                    shape = [(p.x() / 1000, p.y() / 1000) for p in shape]
-                    area = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(shape, shape[1:]))
-                    around = sum(math.dist(a, b) for a, b in zip(shape, shape[1:]))
-                    if abs(area) > around * 0.016:  # Joints of shapes may leave thin cracks.
-                        contours.append((i, shape))
-            lines = [
-                (i, points, strong)
-                for i, part in enumerate(figure.parts)
-                for points, front, strong in part.lines
-                if front
-            ]
-            found = hidden.visible(figure.solids, contours, lines)
-            self.lines = [(polygon(points), True, strong) for points, strong in found]
-        else:
-            self.lines = [
-                (polygon([p[:2] for p in points]), front, strong) for points, front, strong in figure.lines
-            ]
-        boxes = [line.boundingRect() for line, *_ in self.lines]
-        self.box = QRectF(
-            QPointF(min(b.left() for b in boxes), min(b.top() for b in boxes)),
-            QPointF(max(b.right() for b in boxes), max(b.bottom() for b in boxes)),
-        )
-
-
-def figure_of(f):
-    """Build the model once for all windows that show it."""
-    key = json.dumps([f[k] for k in SHAPE])
-    if key not in built:
-        while len(built) > 3:  # The main view, the side view and their previous states.
-            built.pop(next(iter(built)))
-        built[key] = Drawing(f)
-    return built[key]
-
-
-def bounds(figure):
-    """Return the rectangle around the model in its own units."""
-    return QRectF(figure.box)
-
-
-def paint(p, f, matrix, clip):
-    """Draw the model. Near parts hide far ones, the canvas stays visible through all."""
-    figure = figure_of(f)
-    area = matrix.mapRect(bounds(figure)).adjusted(-6, -6, 6, 6).intersected(QRectF(clip)).toAlignedRect()
-    if not area.isEmpty():
-        p.drawImage(area.topLeft(), render(figure, matrix, area, p.device().devicePixelRatioF()))
-
-
-def render(figure, matrix, area, ratio):
-    """Return a picture of the given area of the window."""
-    image = QImage(area.size() * ratio, QImage.Format_ARGB32_Premultiplied)
-    image.setDevicePixelRatio(ratio)
-    image.fill(Qt.transparent)
-
-    q = QPainter(image)
-    q.setRenderHint(QPainter.Antialiasing)
-    q.translate(-area.topLeft())
-    if not figure.shadow.isEmpty():
-        path = QPainterPath()
-        path.addPolygon(matrix.map(figure.shadow))
-        q.fillPath(path, QColor(40, 60, 90, 120))
-    dark = QColor(0, 0, 0, 120)
-    lines = [(matrix.map(points), front, strong) for points, front, strong in figure.lines]
-    for edge in (True, False):
-        for line, front, strong in lines:
-            width = (2.1 if figure.solid else 1.7) if strong and front else 1.0
-            color = dark if edge else QColor(ACC)
-            if edge:
-                width += 1.5
-            elif not front:
-                color.setAlpha(185)
-            elif not strong and figure.solid:
-                color.setAlpha(190)
-            style = Qt.SolidLine if front else Qt.DashLine
-            q.setPen(QPen(color, width, style, Qt.RoundCap, Qt.RoundJoin))
-            q.drawPolyline(line)
-    q.end()
-    return image
 
 
 def tag(p, area, pos, text):
@@ -285,17 +173,23 @@ class Points:
     def __init__(self, shop, side=False):
         self.shop = shop
         self.side = side  # Seen from the side, where depth becomes visible.
+        self.ready = from_side(shop.f)  # What the small view shows: it follows a little later.
         self.name = None  # The part under the pressed pen.
         self.hover = None
         self.near = []
+        self.away = {}  # Distances from the pen to the points near it.
+        self.tapped = None  # Where the last tap was: there the chosen point stays first.
         self.start = self.last = QPointF()
         self.grip = (0, 0)
         self.moved = False
         self.again = False
+        self.stopped = False  # A drag was taken back, the pen is still down.
+        self.known = {}  # What moves with a point, for the current model.
+        self.known_both = False
 
     @property
     def f(self):
-        return from_side(self.shop.f) if self.side else self.shop.f
+        return self.ready if self.side else self.shop.f
 
     def shown(self, matrix):
         """Return the points of the model. A small head hides the points of its eyes."""
@@ -316,6 +210,10 @@ class Points:
             form = s.forms.get(name)
             if name == self.shop.part:
                 return True
+            if not in_zone(name, f["zone"]):
+                return False
+            if name[:-1] in skeleton.EYE_FORMS and size < (60 if f["zone"] else 110):
+                return False
             if name.startswith("ear") and re.search("(Root|Low|High)[LR]", name) and size < 85:
                 return False  # Too close to each other on a small ear.
             if form and form.key[0] == "h":
@@ -324,29 +222,52 @@ class Points:
                     and turned(tuple(a - c for a, c in zip(s.joints[name], s.joints["head"])))[2]
                     > -0.3 * s.scale
                 )
+            if form and name[-1] in "LR":  # The far side of the body.
+                return turned(form.world(form.out))[2] > -0.35
             return reach > 38 or not skeleton.is_eye(name)
 
         return {n: p for n, p in found.items() if clear(n)}
 
     def find(self, pos, matrix):
         """Return parts under the pen, the nearest first."""
-        found = []
+        found, self.away = [], {}
         for name, (x, y, z) in self.shown(matrix).items():
             way = matrix.map(QPointF(x, y)) - pos
             distance = math.hypot(way.x(), way.y())
             if distance < self.REACH:
                 # Points often overlap: prefer the gaze, the ends of limbs and the near side.
                 first = name == "gaze" or name.startswith(("hand", "foot", "wrist", "x"))
+                self.away[name] = distance
                 found.append((round(distance / 6), not first, -z, name))
         return [name for *_, name in sorted(found)]
 
+    def pick(self, pos, matrix):
+        """Return the part that a press would take here. Hovering and pressing always agree."""
+        self.near = near = self.find(pos, matrix)
+        if not near:
+            return None
+        part, first = self.shop.part, self.away[near[0]]
+        if part in near:
+            tap = self.tapped and math.hypot(*(pos - self.tapped).toTuple()) < 6
+            if tap or self.away[part] < first + 6:
+                return part
+        # Between two points the choice does not tremble.
+        if self.hover in near and self.away[self.hover] < first + 4:
+            return self.hover
+        return near[0]
+
+    def point(self, pos, matrix):
+        """The pen hovers here. Returns whether another part is under it now."""
+        before, self.hover = self.hover, self.pick(pos, matrix)
+        return before != self.hover
+
     def press(self, pos, matrix):
         """Take a part. Returns whether there is one."""
-        self.near = self.find(pos, matrix)
-        self.again = self.shop.part in self.near
-        self.name = self.shop.part if self.again else self.near[0] if self.near else None
+        self.name = self.pick(pos, matrix)
+        self.again = self.name is not None and self.name == self.shop.part
         self.start = self.last = pos
-        self.moved = False
+        self.moved = self.stopped = False
+        self.shop.hold()
         if self.name:
             self.shop.choose(self.name)
             # The part keeps its distance to the pen while it is held.
@@ -356,8 +277,7 @@ class Points:
         return bool(self.name)
 
     def fixed(self):
-        """Hips and a separate head have nothing to turn around: they turn the model."""
-        return self.name == "root" or self.name == "head" and self.shop.f["kind"] == HEAD
+        return self.shop.fixed(self.name)
 
     def move(self, pos, matrix):
         d = pos - self.start
@@ -376,9 +296,120 @@ class Points:
         """A second tap on overlapping points takes the next one."""
         if self.name and not self.moved and self.again:
             self.shop.choose(self.near[(self.near.index(self.name) + 1) % len(self.near)])
+        if self.name and not self.moved:
+            self.tapped, self.hover = self.start, self.shop.part
+        elif self.moved:
+            self.tapped, self.hover = None, self.name
         self.name = None
+        self.moved = self.stopped = False
+        self.shop.drop()
 
-    def paint(self, p, matrix, area, size):
+    def cancel(self):
+        """Take back the drag that goes on now. Returns whether there was one."""
+        if not self.name or not self.moved:
+            return False
+        self.name, self.moved, self.stopped = None, False, True
+        self.shop.drop(False)
+        return True
+
+    def nudge(self, key, fast, matrix):
+        """Move the chosen part with the arrow keys, a pixel or ten at a time."""
+        way = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}.get(key)
+        name = self.shop.part
+        if not way or not name or self.name or self.shop.fixed(name):
+            return False
+        size = (10 if fast else 1) / math.sqrt(abs(matrix.determinant()))
+        x, y, _ = view(self.f)(skeleton.solve(self.f).joints[name])
+        step = way[0] * size, way[1] * size
+        self.shop.drag(name, (x + step[0], -y + step[1]), step, self.f)
+        return True
+
+    def cursor(self, usual):
+        """Return the usual sign for things that can be moved, over a point."""
+        return usual if not self.hover or self.shop.fixed(self.hover) else Qt.SizeAllCursor
+
+    def reaction(self, name):
+        """Return the glow of everything that moves with a part, and whether both sides do."""
+        shop = self.shop
+        key = repr([name, shop.stretch, shop.mirror, shop.whole, *(self.f[k] for k in SHAPE)])
+        if key not in self.known:
+            found, both = shop.reaction(name, self.f)
+            while len(self.known) > 30:
+                self.known.pop(next(iter(self.known)))
+            self.known[key] = Glow(found, self.f) if found else None, both
+        return self.known[key]
+
+    def change(self):
+        """Return the glow of what this drag has moved, and of the places it came from."""
+        now = scene(self.shop.f)
+        before = scene({**self.shop.f, **self.shop.held[0]})
+        new, old = now.without(before), before.without(now)
+        if self.name:
+            new = self.shop.trim(new, self.name, skeleton.solve(self.shop.f))
+        return [Glow(part, self.f) if part else None for part in (new, old)]
+
+    def words(self, name, both):
+        """Say what will move, not only what is under the pen."""
+        text = title(self.shop.f, name)
+        if self.shop.fixed(name):
+            return text + " · поворот модели"
+        if both:
+            text = text.replace("левая сторона", "обе стороны").replace("правая сторона", "обе стороны")
+        if not self.shop.stretch and posing.limb_of(self.shop.f, name, self.shop.whole):
+            if self.shop.f["body"] in skeleton.FERALS:
+                text += " · тянет всю лапу"
+            else:
+                text += " · тянет всю руку" if name[:-1] in ("hand", "wrist") else " · тянет всю ногу"
+        return text
+
+    def beside(self, p, area, matrix, spot, text, lit):
+        """Return a place for the name near the point, where it does not cover what is lit up."""
+        box = QRectF(p.fontMetrics().boundingRect(text)).adjusted(-8, -5, 8, 5)
+        w, h = box.width(), box.height()
+        ways = [(16, -34), (16, 14), (-16 - w, -34), (-16 - w, 14), (-w / 2, -h - 22), (-w / 2, 22)]
+        if lit:
+            glow = matrix.mapRect(lit.box)
+            ways += [(-w / 2, glow.top() - h - 10 - spot.y()), (-w / 2, glow.bottom() + 10 - spot.y())]
+            ways += [(glow.right() + 10 - spot.x(), -h / 2), (glow.left() - 10 - w - spot.x(), -h / 2)]
+            room = QRectF(area).adjusted(4, 4, -4, -4)
+            for x, y in ways:
+                place = QRectF(spot.x() + x, spot.y() + y, w, h)
+                if room.contains(place) and not lit.covers(place, matrix):
+                    return place.topLeft()
+        return spot + QPointF(*ways[0])
+
+    def shine(self, p, matrix, busy):
+        """Light up what moves now, or what would move. Returns the glow and whether both sides do."""
+        color = QColor(GLOW)
+        name = self.name or self.hover or self.shop.part
+        if busy or self.shop.f["kind"] not in (HEAD, BODY):
+            return None, False
+        both, lit = False, None
+        if self.shop.held and self.shop.held[0]["custom"] != self.shop.f["custom"]:
+            new, old = self.change()
+            if old:
+                old.paint(p, matrix, QColor(225, 232, 240, 130), 1.2, style=Qt.DashLine)
+            if new:
+                new.paint(p, matrix, color, 2.4, 95)
+                lit = new
+            other = editing.twin(self.name or "")
+            if self.name and other in skeleton.solve(self.shop.f).joints:
+                both = self.known_both
+        elif name and name in skeleton.solve(self.shop.f).joints:
+            glow, both = self.reaction(name)
+            self.known_both = both
+            if glow and not self.shop.fixed(name):
+                lit = glow
+                if name == self.name or name == self.hover:
+                    glow.paint(p, matrix, color, 2, 62)
+                else:  # Only chosen: a thin outline does not cover the drawing.
+                    color.setAlpha(150)
+                    glow.paint(p, matrix, color, 1.2)
+        return lit, both
+
+    def paint(self, p, matrix, area, size, busy=False):
+        """busy is a model that turns or is not finished: then nothing is lit up."""
+        lit, both = self.shine(p, matrix, busy)
         found = self.shown(matrix)
         places = {name: matrix.map(QPointF(x, y)) for name, (x, y, _) in found.items()}
         part = self.shop.part
@@ -399,20 +430,44 @@ class Points:
             grow = 2.5 if name == part else 1.5 if name == self.hover else 0
             radius = size * (0.7 + 0.4 * near) * (0.85 if skeleton.is_form(name) else 1) + grow
             p.setPen(QPen(QColor(DARK), 1.5))
-            p.setBrush(QColor("white") if name == part else color)
+            p.setBrush(QColor("white") if name == part else QColor(GLOW) if name == self.hover else color)
+            p.setOpacity(0.3 if self.moved and name != self.name else 1)  # The rest steps back.
             p.drawEllipse(places[name], radius, radius)
+        p.setOpacity(1)
         if part in places:
             p.setPen(QPen(QColor("white"), 1.5))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(places[part], size + 7, size + 7)
-        name = self.hover or part
+        name = self.name or self.hover or part
         if name in places and not self.side:
-            tag(p, area, places[name] + QPointF(16, -34), title(self.shop.f, name))
+            text = self.words(name, both)
+            tag(p, area, self.beside(p, area, matrix, places[name], text, lit), text)
 
 
 def from_side(f):
     """The same model turned so that the viewer is on the right."""
     return {**f, "yaw": wrap(f["yaw"] + 90), "roll": 0}
+
+
+class Sharp(QTimer):
+    """Waits until the model rests: a fine filling takes longer than a frame."""
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.setSingleShot(True)
+        self.ready = False
+        self.widget = widget
+        self.timeout.connect(self.finish)
+        widget.shop.changed.connect(self.wait)
+        self.start(150)
+
+    def wait(self):
+        self.ready = False
+        self.start(150)
+
+    def finish(self):
+        self.ready = True
+        self.widget.update()
 
 
 class SideView(QWidget):
@@ -433,19 +488,21 @@ class SideView(QWidget):
         self.refresh()
 
     def wait(self):
-        if self.points.name:
+        if self.points.name or self.points.stopped:
             self.refresh()
-        elif not self.later.isActive():
-            self.later.start(90)
+        else:  # Starts again with every change: a second drawing would slow down the first.
+            self.later.start(140)
 
     def refresh(self):
+        self.later.stop()
+        self.ready = self.points.ready = from_side(self.shop.f)
         self.setVisible(bool({"depth", "remove", "form"} & self.shop.abilities()))
         self.update()
 
     def matrix(self):
         """Show the model around the selected part, still while the pen is down."""
         if self.box is None or self.points.name is None:
-            f = from_side(self.shop.f)
+            f = self.ready
             self.box = bounds(figure_of(f))
             spot = points(f).get(self.shop.part)
             if spot and f["kind"] == BODY:
@@ -466,8 +523,8 @@ class SideView(QWidget):
         p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 10, 10)
         p.setClipRect(self.rect().adjusted(3, 3, -3, -3))
         matrix = self.matrix()
-        paint(p, from_side(self.shop.f), matrix, self.rect())
-        self.points.paint(p, matrix, self.rect(), 4)
+        paint(p, self.ready, matrix, self.rect(), self.points.moved, self.shop.f["shade"])
+        self.points.paint(p, matrix, self.rect(), 4, self.later.isActive())
         p.setPen(QColor(INK))
         p.setFont(QFont("Segoe UI", 8))
         p.drawText(self.rect().adjusted(8, 5, -8, -5), Qt.AlignTop | Qt.AlignLeft, "Сбоку")
@@ -476,6 +533,8 @@ class SideView(QWidget):
     def mousePressEvent(self, e):
         if e.button() != Qt.LeftButton:
             return
+        if self.later.isActive():
+            self.refresh()
         matrix = self.matrix()
         # The selected part first: other points are close on a small picture.
         name = self.shop.part
@@ -514,9 +573,24 @@ class FigureLayer(Overlay):
         self.sharpen = QTimer(self)
         self.sharpen.setSingleShot(True)
         self.sharpen.timeout.connect(self.rest)
+        self.motion = Motion(self, self.update)
+        self.edited = False
+        self.crisp = True  # Is the filling drawn finely?
+        self.refine = QTimer(self)
+        self.refine.setSingleShot(True)
+        self.refine.timeout.connect(self.finish)
+
+    def shade(self):
+        return self.f["shade"] if self.f["solid"] else LINES
+
+    def finish(self):
+        self.crisp, self.picture = True, None
+        self.update()
 
     def apply(self, f, screen, editing=False):
         self.f = f
+        new = f["on"] and not editing and not self.active and not self.edited
+        self.edited = editing
         self.active = f["on"] and not editing
         if not self.active:
             self.sharpen.stop()
@@ -524,6 +598,14 @@ class FigureLayer(Overlay):
             return
         self.setScreen(screen)
         self.full = screen.geometry()
+        if new:
+            self.motion.start(dict(f))
+        if self.shade():  # A fine filling waits until the sliders stop.
+            self.crisp, self.picture = False, None
+            self.refine.start(200)
+        elif self.refine.isActive() or self.picture:
+            self.refine.stop()
+            self.picture = None
         self.settle()
         self.show()
 
@@ -592,6 +674,9 @@ class FigureLayer(Overlay):
         A drawing takes a few frames, so lines become sharp again after a stop.
         """
         figure = figure_of(self.f)
+        if self.motion.grown < 1:
+            paint(p, self.f, matrix, self.rect(), False, self.shade(), True, self.motion.grown)
+            return
         if self.picture and self.picture[0] is figure and self.picture[1] != matrix and self.moving:
             _, old, area, image = self.picture
             back, ok = old.inverted()
@@ -611,7 +696,8 @@ class FigureLayer(Overlay):
             area = area.toAlignedRect()
             if area.isEmpty():
                 return
-            self.picture = figure, matrix, area, render(figure, matrix, area, self.devicePixelRatioF())
+            image = render(figure, matrix, area, self.devicePixelRatioF(), self.shade(), not self.crisp)
+            self.picture = figure, matrix, area, image
         p.drawImage(self.picture[2].topLeft(), self.picture[3])
 
 
@@ -628,12 +714,29 @@ class FigurePreview(QWidget):
         self.points = Points(shop)
         self.box = None
         self.near = False  # Shows only the head of a whole figure.
+        self.motion = Motion(self, self.update)
+        self.sharp = Sharp(self)
+        self.setFocusPolicy(Qt.ClickFocus)
+        shop.jumped.connect(self.jump)
+        self.fitted = None
         self.setMinimumSize(260, 260)
         self.setCursor(Qt.OpenHandCursor)
         self.setMouseTracking(True)
         shop.changed.connect(self.update)
         shop.chosen.connect(self.update)
         self.sideView = SideView(shop, self)
+        shop.chosen.connect(self.placeSide)
+
+    def placeSide(self):
+        """Keep the small view away from the chosen point."""
+        side, left = self.sideView, False
+        found = self.points.shown(self.matrix()).get(self.shop.part)
+        if found:
+            spot = self.matrix().map(QPointF(*found[:2]))
+            left = (
+                spot.x() > self.width() - side.width() - 40 and spot.y() > self.height() - side.height() - 60
+            )
+        side.move(8 if left else self.width() - side.width() - 8, self.height() - side.height() - 8)
 
     def matrix(self):
         """Fit the model to the widget. It keeps still while the pen is down."""
@@ -645,16 +748,27 @@ class FigurePreview(QWidget):
                 reach = s.scale * 2.6
                 self.box = QRectF(x - reach, -y - reach, reach * 2, reach * 2)
         room = self.MARGIN * 2
+        box = self.fitted = self.motion.fit(self.box)
         radius = min(
-            (self.width() - room) / max(self.box.width(), 0.1),
-            (self.height() - room) / max(self.box.height(), 0.1),
+            (self.width() - room) / max(box.width(), 0.1),
+            (self.height() - room) / max(box.height(), 0.1),
         )
-        middle = QPointF(self.width() / 2, self.height() / 2) - self.box.center() * radius
+        middle = QPointF(self.width() / 2, self.height() / 2) - box.center() * radius
         return placed(middle, radius)
+
+    def jump(self, before):
+        self.shop.seen = who(self.shop.f)
+        self.motion.jump(before, self.shop.f, self.fitted)
+
+    def showEvent(self, e):
+        if self.shop.seen != who(self.shop.f):  # Once for every new character.
+            self.motion.start(self.shop.f)
+        self.shop.seen = who(self.shop.f)
 
     def resizeEvent(self, e):
         size = max(110, min(170, self.width() // 3))
-        self.sideView.setGeometry(self.width() - size - 8, self.height() - size - 8, size, size)
+        self.sideView.resize(size, size)
+        self.placeSide()
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -664,14 +778,19 @@ class FigurePreview(QWidget):
         p.drawRoundedRect(self.rect(), 12, 12)
         p.setClipRect(self.rect())
         matrix = self.matrix()
-        paint(p, self.shop.f, matrix, self.rect())
-        self.points.paint(p, matrix, self.rect(), 3.5)
+        f, busy = self.shop.f, self.motion.active
+        quick = self.travel or self.points.moved or bool(busy and self.motion.source)
+        rough = quick or not self.sharp.ready
+        paint(p, self.motion.frame(f), matrix, self.rect(), quick, f["shade"], rough, self.motion.grown)
+        if not busy:
+            self.points.paint(p, matrix, self.rect(), 3.5, self.travel)
 
     def mousePressEvent(self, e):
-        matrix = self.matrix()
         if self.last is not None:
             return  # Another button during a drag.
+        self.motion.stop()
         self.last = e.position()
+        matrix = self.matrix()
         self.travel = False
         if e.button() == Qt.LeftButton:  # Other buttons only turn the model.
             self.points.press(self.last, matrix)
@@ -679,11 +798,11 @@ class FigurePreview(QWidget):
     def mouseMoveEvent(self, e):
         pos = e.position()
         if self.last is None:
-            near = self.points.find(pos, self.matrix())
-            hover = near[0] if near else None
-            if hover != self.points.hover:
-                self.points.hover = hover
+            if self.points.point(pos, self.matrix()):
+                self.setCursor(self.points.cursor(Qt.OpenHandCursor))
                 self.update()
+            return
+        if self.points.stopped:
             return
         if self.points.name and not self.points.fixed():
             self.points.move(pos, self.matrix())
@@ -703,11 +822,20 @@ class FigurePreview(QWidget):
             self.shop.choose(None)
         self.points.release()
         self.last = None
+        self.travel = False
         self.update()
 
     def leaveEvent(self, e):
         self.points.hover = None
         self.update()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and (self.points.cancel() or self.sideView.points.cancel()):
+            return
+        if e.key() == Qt.Key_Z and not e.modifiers():
+            self.shop.change({"shade": (self.shop.f["shade"] + 1) % len(SHADES)})
+        elif not self.points.nudge(e.key(), bool(e.modifiers() & Qt.ShiftModifier), self.matrix()):
+            super().keyPressEvent(e)
 
 
 class FigureEditor(QWidget):
@@ -724,22 +852,38 @@ class FigureEditor(QWidget):
         self.follower = follower
         self.closed = closed
         self.mode = None
+        self.before = None  # The place of the model when a drag began.
+        self.drawn = None  # Where the model was drawn last while it moved.
         self.travel = False
         self.last = QPointF()
         self.points = Points(shop)
+        self.motion = Motion(self, self.redraw)
+        self.sharp = Sharp(self)
+        shop.jumped.connect(self.jump)
+        if not shop.f["on"]:
+            self.motion.start(shop.f)
         self.bar = QWidget(self)
         views = btn("Ракурс", lambda: self.menu(views, VIEWS, self.look))
         self.poses = btn("Поза", lambda: self.menu(self.poses, poses(), shop.preset))
         self.styles = btn("Стиль", lambda: self.menu(self.styles, editing.STYLES, shop.style))
-        self.detail = btn("Все точки", lambda: shop.change({"detail": self.detail.isChecked()}))
+        self.detail = btn("Все точки", lambda: shop.change(choose_detail(self.detail.isChecked())))
+        self.detail.setObjectName("tab")
         self.detail.setCheckable(True)
-        self.back = btn("Отменить", shop.undo)
+        self.zone = combo(ZONES, self.f["zone"], lambda i: shop.change(choose_zone(i)))
+        self.zone.setToolTip("Какие точки показывать")
+        self.shade = combo(SHADES, self.f["shade"], lambda i: shop.change({"shade": i}))
+        self.shade.setToolTip("Как показать модель (Z)")
+        self.back = tool(0xE7A7, "Отменить (Ctrl+Z)", shop.undo)
+        self.again = tool(0xE7A6, "Вернуть (Ctrl+Shift+Z)", shop.redo)
         self.match = btn("По рисунку", self.mark)
         self.match.setToolTip("Отметьте на рисунке глаза, нос и уши: голова повернётся и подстроится сама")
-        self.bar.setLayout(row(views, self.poses, self.styles, self.detail, self.match, self.back))
+        self.bar.setLayout(
+            row(views, self.poses, self.styles, self.shade, self.zone, self.detail, self.match)
+        )
         gone = btn("Убрать", self.remove)
         gone.setToolTip("Убрать модель с холста. Вернуть её можно кнопкой «На холст»")
-        self.bar.layout().addWidget(gone)
+        for button in (self.back, self.again, gone):
+            self.bar.layout().addWidget(button)
         self.bar.layout().addWidget(btn("Готово", self.close, True))
         self.marking = None  # Marks on the drawing, while the head is being laid over it.
         self.markBar = QWidget(self)
@@ -792,15 +936,27 @@ class FigureEditor(QWidget):
 
     def look(self, name):
         yaw, pitch = VIEWS[name]
-        self.shop.change({"yaw": yaw, "pitch": pitch, "roll": 0})
+        self.shop.leap({"yaw": yaw, "pitch": pitch, "roll": 0})
+
+    def jump(self, before):
+        self.motion.jump(before, self.f)
 
     def refresh(self):
         self.poses.setVisible(self.f["kind"] == BODY)
         self.styles.setVisible(self.f["kind"] in (HEAD, BODY))
         self.detail.setVisible(self.f["kind"] in (HEAD, BODY))
         self.detail.setChecked(self.f["detail"])
+        self.zone.setVisible(self.f["kind"] in (HEAD, BODY))
+        self.zone.blockSignals(True)
+        self.zone.setCurrentIndex(self.f["zone"])
+        self.zone.blockSignals(False)
+        self.shade.setVisible(self.f["kind"] in (HEAD, BODY))
+        self.shade.blockSignals(True)
+        self.shade.setCurrentIndex(self.f["shade"])
+        self.shade.blockSignals(False)
         self.match.setVisible(self.f["kind"] == HEAD)
         self.back.setEnabled(bool(self.shop.history))
+        self.again.setEnabled(bool(self.shop.undone))
         self.bar.setVisible(not self.marking)
         self.markBar.setVisible(bool(self.marking))
         if self.marking:
@@ -819,7 +975,33 @@ class FigureEditor(QWidget):
             y = max(24, (self.height() - self.panel.height() - self.sideView.height() - 12) // 2)
             self.panel.move(x, y)
             self.sideView.move(x, y + self.panel.height() + 12)
-        self.update()
+        self.redraw()
+
+    def redraw(self):
+        """Repaint only the model while it moves: the window is as large as the screen."""
+        if not (self.mode or self.motion.active) or self.marking:
+            self.drawn = None
+            self.update()
+            return
+        shift = self.shift()
+        matrix = placed(self.center(), self.radius()) * shift
+        size, tilt = self.handles()
+        r = self.radius()
+        area = matrix.mapRect(bounds(figure_of(self.f, True)))
+        if self.before is not None:  # The dashed outline of the old place.
+            area |= matrix.mapRect(self.before)
+        area |= shift.mapRect(QRectF(self.center() - QPointF(r, r), self.center() + QPointF(r, r)))
+        for x, y, _ in self.points.shown(matrix).values():
+            area |= QRectF(matrix.map(QPointF(x, y)), QSizeF(1, 1))
+        for point in (size, tilt):
+            area |= QRectF(shift.map(point), QSizeF(1, 1))
+        # Room for handles and names of the points beside them.
+        now = area.adjusted(-340, -50, 340, 50).toAlignedRect()
+        if self.drawn is None:
+            self.update()
+        else:
+            self.update(now | self.drawn)
+        self.drawn = now
 
     def shift(self):
         return self.follower.shift() if self.f["follow"] else QTransform()
@@ -834,13 +1016,16 @@ class FigureEditor(QWidget):
         """Return the positions of the size and tilt handles."""
         c, r = self.center(), self.radius() * 1.5
         a = math.radians(self.f["roll"])
-        return c + QPointF(r * 0.75, r * 0.75), c + QPointF(math.sin(a) * r, -math.cos(a) * r)
+        way = QPointF(math.sin(a) * r, -math.cos(a) * r)
+        room = QRectF(self.rect()).adjusted(20, 90, -20, -20)  # Not under the buttons at the top.
+        k = next((k for k in (1, 0.9, 0.8) if room.contains(self.shift().map(c + way * k))), 0.7)
+        return c + QPointF(r * 0.75, r * 0.75), c + way * k
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         # Windows sends clicks on fully transparent pixels to the program below.
-        p.fillRect(self.rect(), QColor(16, 22, 32, 20 if self.marking else 70))
+        p.fillRect(e.rect(), QColor(16, 22, 32, 20 if self.marking else 70))
         shift = self.shift()
         matrix = placed(self.center(), self.radius()) * shift
         if self.marking:  # Until there are enough marks the old model would only be in the way.
@@ -848,7 +1033,13 @@ class FigureEditor(QWidget):
                 paint(p, self.f, matrix, self.rect())
             self.marking.paint(p, shift)
             return
-        paint(p, self.f, matrix, self.rect())
+        busy = self.motion.active
+        quick = bool(self.mode and (self.travel or self.points.moved)) or bool(busy and self.motion.source)
+        p.setOpacity(1 if self.f["shade"] == LINES else 0.85)  # The drawing below stays visible.
+        rough = quick or not self.sharp.ready
+        look = self.f["shade"], rough, self.motion.grown
+        paint(p, self.motion.frame(self.f), matrix, self.rect(), quick, *look)
+        p.setOpacity(1)
         size, tilt = (shift.map(point) for point in self.handles())
         center = shift.map(self.center())
         p.setBrush(Qt.NoBrush)
@@ -856,7 +1047,8 @@ class FigureEditor(QWidget):
         p.drawEllipse(center, self.radius(), self.radius())
         p.drawLine(center, tilt)
         p.setFont(QFont("Segoe UI", 11))
-        self.points.paint(p, matrix, self.rect(), 5)
+        if not busy:
+            self.points.paint(p, matrix, self.rect(), 5, self.travel)
         for point, text in ((size, "Размер"), (tilt, "Наклон")):
             p.setPen(QPen(QColor(DARK), 2))
             p.setBrush(QColor(ACC))
@@ -879,6 +1071,7 @@ class FigureEditor(QWidget):
     def mousePressEvent(self, e):
         if self.mode:
             return  # Another button during a drag.
+        self.motion.stop()
         pos = self.inside(e.position())
         if self.marking:
             if e.button() == Qt.LeftButton:
@@ -887,6 +1080,7 @@ class FigureEditor(QWidget):
             return
         self.last = pos
         self.travel = False
+        self.before = QRectF(bounds(figure_of(self.f, True)))
         if e.button() != Qt.LeftButton:
             # The wheel button moves the picture in drawing programs, here it moves the model.
             self.mode = "move"
@@ -916,11 +1110,11 @@ class FigureEditor(QWidget):
                 self.marking.hover(e.position())
             return
         if self.mode is None:
-            near = self.points.find(pos, self.matrix())
-            hover = near[0] if near else None
-            if hover != self.points.hover:
-                self.points.hover = hover
+            if self.points.point(pos, self.matrix()):
+                self.setCursor(self.points.cursor(Qt.ArrowCursor))
                 self.update()
+            return
+        if self.points.stopped:
             return
         d = pos - self.last
         if self.mode == "pose" and not self.points.fixed():
@@ -975,7 +1169,15 @@ class FigureEditor(QWidget):
             elif e.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
                 self.marked(e.key() != Qt.Key_Escape)
         elif e.key() == Qt.Key_Z and e.modifiers() & Qt.ControlModifier:
-            self.shop.undo()
+            self.shop.redo() if e.modifiers() & Qt.ShiftModifier else self.shop.undo()
+        elif e.key() == Qt.Key_Y and e.modifiers() & Qt.ControlModifier:
+            self.shop.redo()
+        elif e.key() == Qt.Key_Z:
+            self.shop.change({"shade": (self.f["shade"] + 1) % len(SHADES)})
+        elif self.points.nudge(e.key(), bool(e.modifiers() & Qt.ShiftModifier), self.matrix()):
+            pass
+        elif e.key() == Qt.Key_Escape and (self.points.cancel() or self.sideView.points.cancel()):
+            pass  # The first press takes the drag back, the next one closes the editor.
         elif e.key() == Qt.Key_Delete and "remove" in self.shop.abilities():
             self.shop.remove()
         elif e.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):

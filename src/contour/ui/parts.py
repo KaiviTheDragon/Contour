@@ -2,16 +2,20 @@
 
 import re
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QGridLayout, QSlider, QWidget
+from PySide6.QtWidgets import QFrame, QGridLayout, QSizePolicy, QWidget
 
 from contour.core.editing import PAIRED, twin
 from contour.core.skeleton import (
+    BODY_FORMS,
+    EAR_FORMS,
+    EXTRA,
     EYE_RANGES,
     FERALS,
     HUMAN,
+    JOINTS,
     LIMIT,
     MOUTH_RANGES,
+    MUSCLES,
     PERSON,
     eye_look,
     head_key,
@@ -19,8 +23,8 @@ from contour.core.skeleton import (
     mouth_look,
     top_look,
 )
-from contour.ui.style import ACC
-from contour.ui.widgets import add, box, btn, check, combo, head, label, row
+from contour.ui.style import ACC, SUB
+from contour.ui.widgets import Bar, add, box, btn, check, combo, head, label, row
 
 NAMES = {
     "root": "Таз",
@@ -86,12 +90,74 @@ FORMS = {
     "keel": "Грудь спереди",
     "withers": "Лопатки",
     "rump": "Таз сзади",
+    "loin": "Поясница",
+    "groin": "Низ живота",
+    "neckFront": "Шея спереди",
+    "neckBack": "Загривок",
+    "rib": "Рёбра",
+    "flank": "Бок",
+    "haunch": "Бок таза",
+    "pec": "Грудная мышца",
+    "deltoid": "Плечо снаружи",
+    "bicep": "Бицепс",
+    "tricep": "Трицепс",
+    "elbowTip": "Локоть",
+    "forearm": "Мышца предплечья",
+    "thigh": "Бедро спереди",
+    "ham": "Бедро сзади",
+    "kneeTip": "Колено",
+    "shin": "Голень спереди",
+    "calf": "Икра",
+    "hock": "Пятка",
+    "lidIn": "Внутренний угол глаза",
+    "lidOut": "Внешний угол глаза",
+    "lidTop": "Верхнее веко",
+    "lidLow": "Нижнее веко",
+    "tuft": "Шерсть на щеке",
+    "tuftLow": "Шерсть у челюсти",
 }
 NAMES.update(FORMS)
 TOES = {"1": "Пальцы передней лапы", "2": "Пальцы задней лапы", "": "Пальцы ноги"}
 PAWS = {"keel": "Грудина", "withers": "Холка", "rump": "Круп"}
 PAWS.update({"elbow": "Передняя лапа, верх", "wrist": "Передняя лапа, низ", "hand": "Передняя пясть"})
-PAWS.update(foot="Задняя плюсна")
+PAWS.update(foot="Задняя плюсна", haunch="Бедро у крупа", groin="Пах")
+# Points to show: a few at a time are easier to hit than all at once.
+ZONES = ["Все части", "Глаза", "Морда", "Голова и уши", "Туловище", "Руки", "Ноги", "Хвост и крылья"]
+STEMS = {
+    1: ("eye", "lidIn", "lidOut", "lidTop", "lidLow", "brow"),
+    2: (
+        *("muzzle", "nose", "noseTop", "noseWing", "nostril", "bridge", "stop", "pad", "snout"),
+        *("lip", "lipMid", "chin", "jowl", "under", "jaw"),
+    ),
+    3: (
+        *("head", "gaze", "crown", "forehead", "temple", "nape", "cheek", "jaw", "throat", "brow"),
+        *("tuft", "tuftLow", "ear", "earBase", "hornBase", "hornA", "hornB", "hornC", *EAR_FORMS),
+    ),
+    4: ("root", "chest", "neck", "head", *(n for n in BODY_FORMS if n not in {**MUSCLES, **JOINTS})),
+    5: (
+        "shoulder",
+        "elbow",
+        "wrist",
+        "hand",
+        *(n for n, v in {**MUSCLES, **JOINTS}.items() if v[0] == "arm"),
+    ),
+    6: (
+        "hip",
+        "knee",
+        "ankle",
+        "foot",
+        "toe",
+        *(n for n, v in {**MUSCLES, **JOINTS}.items() if v[0] == "leg"),
+    ),
+    7: ("root", "tail", "wingBase", "wingA", "wingB", "fingerA", "fingerB", "fingerC"),
+}
+
+
+def in_zone(name, zone):
+    """Does a point belong to the chosen zone? Circles added by the user always do."""
+    if not zone or re.fullmatch(EXTRA, name):
+        return True
+    return any(re.fullmatch(stem + r"\d?[LR]?\d?", name) for stem in STEMS[zone])
 
 
 SHAPES = ["Миндаль", "Круглые", "Большие кемоно", "Сонные", "Строгие", "Закрытые ^ ^"]
@@ -116,6 +182,8 @@ def title(f, name):
         text = ("Шея" if stem[0] == "n" else "Хвост") + f", часть {int(stem[-1]) + 1}"
     elif f["body"] in FERALS and stem in PAWS:
         text = PAWS[stem]
+    elif f["body"] != HUMAN and stem == "hock":
+        text = "Скакательный сустав"
     elif f["body"] != HUMAN and stem == "foot":
         text = "Плюсна"
     else:
@@ -141,32 +209,39 @@ class MouthPanel(QWidget):
         column = box(False, 8)
         column.setContentsMargins(0, 0, 0, 0)
         self.combos, self.sliders = {}, {}
-        for key in () if person else ("place", "shape") if short else ("shape", "teeth"):
+        for key in () if person or short else ("shape", "teeth"):
             text, values = self.CHOICES[key]
             self.combos[key] = combo(values, 0, lambda i, k=key: self.choose(k, i))
-            if not short:
-                column.addLayout(row(label(text), 1, self.combos[key]))
-        if short and not person:
-            column.addLayout(
-                row(label("Глаза"), self.combos["place"], 1, label("Морда"), self.combos["shape"])
-            )
+            column.addLayout(row(label(text), 1, self.combos[key]))
+        if short:
+            column.addLayout(self.choices(person))
         grid = QGridLayout()
         grid.setHorizontalSpacing(18)
         for i, key in enumerate(names):
-            bar = QSlider(Qt.Horizontal)
+            bar = Bar()
             bar.setRange(*(LIMIT if key == "thick" else MOUTH_RANGES[key]))
             value = label("", 13, ACC, 600)
             bar.valueChanged.connect(shop.thick if key == "thick" else lambda v, k=key: shop.mouth(**{k: v}))
             self.sliders[key] = bar, value
             grid.addLayout(add(box(False, 3), row(label(self.SLIDERS[key]), 1, value), bar), i // 2, i % 2)
         column.addLayout(grid)
-        if short:
-            for key, values in (("ears", EARS), ("horns", HORNS)):
-                self.combos[key] = combo(values, 0, lambda i, k=key: shop.top(**{k: i}))
-            column.addLayout(row(label("Уши"), self.combos["ears"], 1, label("Рога"), self.combos["horns"]))
         self.setLayout(column)
         shop.changed.connect(self.refresh)
         self.refresh()
+
+    def choices(self, person):
+        """Kinds of ears, horns, eyes and muzzle, with a name above each."""
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(8)
+        found = [("ears", "Уши", EARS), ("horns", "Рога", HORNS)]
+        if not person:
+            found += [(key, *self.CHOICES[key]) for key in ("place", "shape")]
+        for i, (key, text, values) in enumerate(found):
+            act = (lambda n, k=key: self.shop.top(**{k: n})) if i < 2 else lambda n, k=key: self.choose(k, n)
+            self.combos[key] = combo(values, 0, act)
+            grid.addLayout(add(box(False, 4), label(text, 13, SUB), self.combos[key]), i // 2, i % 2)
+        return grid
 
     def choose(self, key, value):
         (self.shop.eye if key == "place" else self.shop.mouth)(**{key: value})
@@ -205,7 +280,7 @@ class PartPanel(QFrame):
         sizes = box(True, 18)
         column.addLayout(sizes)
         for index, (key, text) in enumerate((("length", "Длина"), ("thickness", "Толщина"))):
-            slider = QSlider(Qt.Horizontal)
+            slider = Bar()
             slider.setRange(*LIMIT)
             value = label("", 13, ACC, 600)
             slider.valueChanged.connect(lambda v, k=key: workshop.resize(**{k: v}))
@@ -215,14 +290,14 @@ class PartPanel(QFrame):
             self.names[key] = name
             self.cells[key].setLayout(add(box(False, 3), row(name, 1, value), slider))
             sizes.addWidget(self.cells[key])
-        self.depth = QSlider(Qt.Horizontal)
+        self.depth = Bar()
         self.depth.setRange(-98, 98)
         self.depth.valueChanged.connect(workshop.setDepth)
         self.depthText = label("", 13, ACC, 600)
         self.depthCell = QWidget()
         self.depthCell.setLayout(add(box(False, 3), row(label("Глубина"), 1, self.depthText), self.depth))
         column.addWidget(self.depthCell)
-        self.lean = QSlider(Qt.Horizontal)
+        self.lean = Bar()
         self.lean.valueChanged.connect(workshop.setLean)
         self.leanText = label("", 13, ACC, 600)
         self.leanCell = QWidget()
@@ -251,7 +326,10 @@ class PartPanel(QFrame):
         self.stretch.setToolTip("Когда тянете точку, часть становится длиннее или короче")
         self.whole = check("Вся рука или нога следом", workshop.whole, self.setWhole)
         self.mirror.setToolTip("Размеры, форма и новые круги повторяются на второй стороне")
-        add(column, self.whole, row(self.mirror, 1, self.stretch))
+        add(column, self.whole, row(self.mirror, 1, self.stretch), 1)
+        for cell in (*self.cells.values(), self.depthCell, self.leanCell):
+            cell.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+            cell.layout().setContentsMargins(0, 0, 0, 0)
         self.setLayout(column)
         workshop.changed.connect(self.refresh)
         workshop.chosen.connect(self.refresh)
@@ -270,7 +348,7 @@ class PartPanel(QFrame):
         ]
         pair = box(True, 18)
         for key, text in (("tilt", "Наклон"), ("iris", "Радужка")):
-            slider = QSlider(Qt.Horizontal)
+            slider = Bar()
             slider.setRange(*EYE_RANGES[key])
             value = label("", 13, ACC, 600)
             slider.valueChanged.connect(lambda v, k=key: self.shop.eye(**{k: v}))

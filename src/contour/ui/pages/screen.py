@@ -72,6 +72,11 @@ class ScreenPage:
         self.overlay = Calibration(self)
 
     def resetCal(self):
+        if self.calKey() not in self.cal:
+            return
+        answer = QMessageBox.question(self, "Калибровка", "Удалить калибровку этого экрана?")
+        if answer != QMessageBox.Yes:
+            return
         self.cal.pop(self.calKey(), None)
         self.calStatus()
         self.changed()

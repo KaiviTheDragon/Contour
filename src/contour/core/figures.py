@@ -13,10 +13,11 @@ import math
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from .hidden import Ball, Cone, Hull, Slab
 from .skeleton import (
     ALL_TEETH,
-    ALMOND,
     ANIMALS,
     ANTHRO_DRAGON,
     CAT,
@@ -29,27 +30,29 @@ from .skeleton import (
     FERALS,
     FIN,
     FOX,
-    HEIGHTS,
     HORNS,
     HUMAN,
+    JOINTS,
+    MUSCLES,
     NO_TEETH,
     PERSON,
     RABBIT,
     SCALED,
-    SLEEPY,
     SLIT,
-    STRICT,
+    SWELL,
     TALL,
+    TUFTS,
     WOLF,
     Ear,
+    Eye,
     Skin,
     brow_line,
     chin_low,
     dot,
-    eye_base,
     eye_look,
     frame,
     jaw_hinge,
+    limb,
     lip_middle,
     masses,
     mouth_look,
@@ -79,7 +82,6 @@ UPRIGHT = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
 class Part:
     """A solid piece: it hides what is behind and has one common outline."""
 
-    depth: float = -1e9
     masks: list = field(default_factory=list)
     solids: list = field(default_factory=list)  # The same shapes with their depth.
     # (points with depth, visible from the front, important)
@@ -179,18 +181,6 @@ class Builder:
         self.shift = (0, 0, 0)
 
     @contextmanager
-    def part(self, *middle):
-        """Collect one solid piece. Its depth is the middle of the given points."""
-        before = self.current
-        depth = sum(self.turn(p)[2] for p in middle) / len(middle)
-        self.current = Part(depth)
-        self.figure.parts.append(self.current)
-        try:
-            yield
-        finally:
-            self.current = before
-
-    @contextmanager
     def placed(self, center, axes, scale):
         """Draw in other axes: right, up and forward."""
         before = self.place, self.rows, self.shift
@@ -252,29 +242,12 @@ class Builder:
         """Add a line that is already on the screen plane, y up."""
         self.current.lines.append(([(x, -y, 0.0) for x, y in points], True, strong))
 
-    def mask(self, points):
-        """Fill the convex shape around points of the model."""
-        points = [(x, -y, z) for x, y, z in map(self.turn, points)]
-        self.current.masks.append(hull([p[:2] for p in points]))
-        self.current.solids.append(Hull(points))
-
     def ellipsoid(self, center, radii):
-        """Add the silhouette of an ellipsoid: to the solid piece, or as a line."""
-        cx, cy, cz = self.turn(center)
+        """Add the silhouette of an ellipsoid as a line."""
+        cx, cy, _ = self.turn(center)
         axes = [self.direction(tuple(r if i == j else 0 for j in range(3))) for i, r in enumerate(radii)]
-        xx = sum(a[0] * a[0] for a in axes)
-        xy = sum(a[0] * a[1] for a in axes)
-        yy = sum(a[1] * a[1] for a in axes)
-        p = math.sqrt(max(xx, 1e-12))
-        q = xy / p
-        r = math.sqrt(max(0, yy - q * q))
-        wave = WAVE[14 if p < 0.03 else STEPS if p < 0.4 else 72]
-        points = [(cx + p * c, cy + q * c + r * s) for c, s in wave]
-        if self.current is self.figure.parts[0]:
-            self.outline(points)
-        else:
-            self.current.masks.append([(x, -y) for x, y in points])
-            self.current.solids.append(Ball((cx, -cy, cz), tuple((x, -y, z) for x, y, z in axes)))
+        p, q, r = (float(v[0]) for v in silhouettes(np.array([axes])))
+        self.outline([(cx + p * c, cy + q * c + r * s) for c, s in WAVE[72]])
 
     def ring(self, center, axis, radius):
         """Cross-contour around a limb."""
@@ -282,46 +255,235 @@ class Builder:
         ring = circle((0, 0, 0), tuple(x * radius for x in u), tuple(x * radius for x in v))
         self.add([plus(center, n) for n in ring], ring)
 
-    def tube(self, points, radii, rings=True):
-        """Add a limb of changing thickness with contours at its joints."""
-        for point, r in zip(points, radii):
-            self.ellipsoid(point, (r, r, r))
-        flat = [self.turn(p) for p in points]
-        scale = self.place[2] if self.place else 1
-        for (a, ra), (c, rc) in zip(zip(flat, radii), zip(flat[1:], radii[1:])):
-            ra, rc = ra * scale, rc * scale
-            distance = math.hypot(c[0] - a[0], c[1] - a[1])
-            if distance <= abs(ra - rc) + 1e-6:
-                continue
-            base = math.atan2(c[1] - a[1], c[0] - a[0])
-            spread = math.acos((ra - rc) / distance)
-            quad = []
-            for s, order in ((-1, 1), (1, -1)):
-                x, y = math.cos(base + s * spread), math.sin(base + s * spread)
-                quad += [(a[0] + ra * x, -a[1] - ra * y), (c[0] + rc * x, -c[1] - rc * y)][::order]
-            self.current.masks.append(quad)
-            (ax, ay, az), (cx, cy, cz) = a, c
-            self.current.solids.append(Cone((ax, -ay, az), ra, (cx, -cy, cz), rc))
-        if rings:
-            for i in range(1, len(points) - 1):
-                self.ring(points[i], plus(points[i + 1], points[i - 1], -1), radii[i])
-
-    def loft(self, sections):
-        """Add a body of oval sections along z: (z, half width, half height, height)."""
-        ovals = [[(w * c, y + h * s, z) for c, s in WAVE[24]] for z, w, h, y in sections]
-        x, y, z = self.shift
-        rows = self.rows[0], tuple(-v for v in self.rows[1]), self.rows[2]
-        flat = [[(x, -y, z) for x, y, z in map(self.turn, oval)] for oval in ovals]
-        for i, (a, c) in enumerate(zip(flat, flat[1:])):
-            self.current.masks.append(hull([p[:2] for p in a + c]))
-            self.current.solids.append(Slab((x, -y, z), rows, sections[i], sections[i + 1], a + c))
-        return ovals
-
     def bump(self, form, inner, thick, radius, size):
         """Grow the surface out to a point pulled by the user."""
         end = plus(form.place, form.out, -radius)
         self.tube([inner, end], [thick, radius * size], False)
         self.ring(end, form.out, radius * size)
+
+
+def silhouettes(axes):
+    """Return p, q and r of flat ellipses: x = p cos t, y = q cos t + r sin t, for many ellipsoids."""
+    x, y = axes[:, :, 0], axes[:, :, 1]
+    p = np.sqrt(np.maximum((x * x).sum(1), 1e-12))
+    q = (x * y).sum(1) / p
+    return p, q, np.sqrt(np.maximum((y * y).sum(1) - q * q, 0))
+
+
+class Scene(Builder):
+    """A character before it is turned: lines and solid shapes in the model's axes.
+
+    Turning the model is by far the most frequent change, so everything that does not
+    depend on the view is made once, and project() turns all of it together.
+    """
+
+    def __init__(self):
+        super().__init__(Rotation(0, 0, 0))
+        self.count = 1  # Pieces. The first one is for lines without a body.
+        self.piece = 0
+        self.runs, self.points, self.normals = [], [], []
+        self.balls, self.cones, self.slabs, self.hulls = [], [], [], []
+        self.marks = []  # Lines on the screen, they do not turn.
+        self.known = None  # See traits().
+
+    @contextmanager
+    def part(self):
+        before, self.piece = self.piece, self.count
+        self.count += 1
+        try:
+            yield
+        finally:
+            self.piece = before
+
+    def add(self, points, normals, strong=False):
+        if normals is None:
+            normals = [(0, 0, 0)] * len(points)  # Never looks away.
+        elif isinstance(normals, tuple):
+            normals = [self.direction(normals)] * len(points)
+        else:
+            normals = list(map(self.direction, normals))
+        self.runs.append((self.piece, len(points), strong))
+        self.points += map(self.turn, points)
+        self.normals += normals
+
+    def outline(self, points, strong=True):
+        self.marks.append(([(x, -y, 0.0) for x, y in points], True, strong))
+
+    def mask(self, points):
+        """Fill the convex shape around points of the model."""
+        self.hulls.append((self.piece, tuple(map(self.turn, points))))
+
+    def ellipsoid(self, center, radii):
+        x, y, z = radii
+        axes = self.direction((x, 0, 0)), self.direction((0, y, 0)), self.direction((0, 0, z))
+        self.balls.append((self.piece, self.turn(center), axes))
+
+    def tube(self, points, radii, rings=True):
+        """Add a limb of changing thickness with contours at its joints, or only at the given ones."""
+        for point, r in zip(points, radii):
+            self.ellipsoid(point, (r, r, r))
+        flat = [self.turn(p) for p in points]
+        scale = self.place[2] if self.place else 1
+        for (a, ra), (c, rc) in zip(zip(flat, radii), zip(flat[1:], radii[1:])):
+            self.cones.append((self.piece, (*a, ra * scale, *c, rc * scale)))
+        if rings:
+            for i in range(1, len(points) - 1) if rings is True else rings:
+                self.ring(points[i], plus(points[i + 1], points[i - 1], -1), radii[i])
+
+    def loft(self, sections):
+        """Add a body of oval sections along z: (z, half width, half height, height)."""
+        ovals = [[self.turn((w * c, y + h * s, z)) for c, s in WAVE[24][:-1]] for z, w, h, y in sections]
+        self.slabs.append((self.piece, self.rows, self.shift, sections, ovals))
+
+    def finish(self):
+        """Put everything into arrays."""
+        self.points, self.normals = np.array(self.points, float), np.array(self.normals, float)
+        self.ends = np.cumsum([count for _, count, _ in self.runs]).tolist()
+        self.centers = np.array([center for _, center, _ in self.balls], float)
+        self.axes = np.array([axes for *_, axes in self.balls], float)
+        self.cones = [piece for piece, _ in self.cones], np.array([cone for _, cone in self.cones], float)
+        self.slabs = [(*slab[:4], np.array(slab[4])) for slab in self.slabs]
+        return self
+
+    def traits(self):
+        """Return a few numbers about every line and shape: those that differ have moved."""
+
+        def sample(points):
+            points = np.asarray(points, float)
+            some = points[[round(i * (len(points) - 1) / 4) for i in range(5)]]
+            return np.append(some, points.mean(0))
+
+        if self.known is None:
+            starts = [0, *self.ends[:-1]]
+            lines = [sample(self.points[a:b]) for a, b in zip(starts, self.ends)]
+            # A ball is known by its reach in six directions: turning a round one changes nothing.
+            ways = np.array([(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (0, 1, 1), (1, 0, 1)], float)
+            reach = np.sqrt(((self.axes @ ways.T) ** 2).sum(1)) if self.balls else []
+            balls = [np.append(c, r) for c, r in zip(self.centers, reach)]
+            slabs = [ovals[[0, len(ovals) // 2, -1]][:, ::6].ravel() for *_, ovals in self.slabs]
+            hulls = [sample(points) for _, points in self.hulls]
+            self.known = [np.array(v) for v in (lines, balls, self.cones[1], slabs, hulls)]
+        return self.known
+
+    def without(self, other):
+        """Return only what the other scene does not have in the same place."""
+        kept = []
+        for own, others in zip(self.traits(), other.traits()):
+            if len(own) and len(others):
+                far = np.abs(own[:, None] - others[None]).max(2).min(1)
+                kept.append(np.flatnonzero(far > 0.0015).tolist())
+            else:
+                kept.append(list(range(len(own))))
+        return self.only(*kept)
+
+    def tips(self, places):
+        """Keep the round tops nearest to the given places, without the roots inside of the body."""
+        if not self.balls:
+            return self
+        far = np.linalg.norm(self.centers[None] - np.array(places, float)[:, None], axis=2)
+        balls = sorted(set(far.argmin(1).tolist()))
+        return self.only(range(len(self.runs)), balls, [], range(len(self.slabs)), range(len(self.hulls)))
+
+    def only(self, lines, balls, cones, slabs, hulls):
+        """Return a scene of the chosen lines and shapes."""
+        rest = Scene()
+        rest.count = self.count
+        starts = [0, *self.ends[:-1]]
+        for i in lines:
+            rest.runs.append(self.runs[i])
+            rest.points += self.points[starts[i] : self.ends[i]].tolist()
+            rest.normals += self.normals[starts[i] : self.ends[i]].tolist()
+        rest.balls = [self.balls[i] for i in balls]
+        rest.cones = [(self.cones[0][i], self.cones[1][i]) for i in cones]
+        rest.slabs = [self.slabs[i] for i in slabs]
+        rest.hulls = [self.hulls[i] for i in hulls]
+        return rest.finish()
+
+    def __bool__(self):
+        return bool(self.runs) or self.solid > 0
+
+    @property
+    def solid(self):
+        """Return the number of solid shapes."""
+        return len(self.balls) + len(self.cones[0]) + len(self.slabs) + len(self.hulls)
+
+    def project(self, rotation, quick=False):
+        """Return the turned figure. quick takes fewer points for a model that moves right now."""
+        rows = np.array(rotation.rows) * ((1,), (-1,), (1,))  # The screen has y down.
+        parts = [Part() for _ in range(self.count)]
+        parts[0].lines += self.marks
+        self.turn_lines(parts, rows)
+        # Balls.
+        centers, axes = self.centers.reshape(-1, 3) @ rows.T, self.axes.reshape(-1, 3, 3) @ rows.T
+        p, q, r = (v[:, None] for v in silhouettes(axes))
+        sizes = np.where(p[:, 0] < 0.03, 14, np.where(p[:, 0] < 0.4, STEPS, 72))
+        flat = [None] * len(self.balls)
+        for steps in np.unique(sizes).tolist():
+            which = np.flatnonzero(sizes == steps)
+            c, s = np.array(WAVE[steps][: -1 : 2 if quick else 1]).T
+            x = centers[which, :1] + p[which] * c
+            y = centers[which, 1:2] + q[which] * c + r[which] * s
+            for i, mask in zip(which.tolist(), np.stack([x, y], 2)):
+                flat[i] = mask
+        for (piece, *_), mask, center, three in zip(self.balls, flat, centers.tolist(), axes.tolist()):
+            parts[piece].masks.append(mask)
+            parts[piece].solids.append(Ball(center, three))
+        self.turn_cones(parts, rows)
+        for piece, own, shift, sections, ovals in self.slabs:
+            turned = ovals[:, :: 2 if quick else 1] @ rows.T
+            origin = tuple((rows @ shift).tolist())
+            own = tuple(map(tuple, (rows @ np.array(own)).tolist()))
+            pairs = np.concatenate([turned[:-1], turned[1:]], 1).tolist()
+            for a, c, points in zip(sections, sections[1:], pairs):
+                parts[piece].masks.append(hull([(x, y) for x, y, _ in points]))
+                parts[piece].solids.append(Slab(origin, own, a, c, points))
+        rows_ = tuple(map(tuple, rows.tolist()))
+        for piece, points in self.hulls:
+            turned = (np.array(points) @ rows.T).tolist()
+            parts[piece].masks.append(hull([(x, y) for x, y, _ in turned]))
+            parts[piece].solids.append(Hull(turned, points, rows_, (0, 0, 0)))
+        return Figure(parts)
+
+    def turn_lines(self, parts, rows):
+        """Split lines where they pass to the far side."""
+        if not self.runs:
+            return
+        flat = (self.points @ rows.T).tolist()
+        front = self.normals @ rows[2] >= -1e-9
+        pair = front[:-1] & front[1:]  # Is the piece after every point visible?
+        turns = np.flatnonzero(pair[:-1] != pair[1:]) + 1
+        start, nearest = 0, 0
+        turns, pair = turns.tolist(), pair.tolist()
+        for (piece, _, strong), stop in zip(self.runs, self.ends):
+            while nearest < len(turns) and turns[nearest] <= start:
+                nearest += 1
+            begin = start
+            while nearest < len(turns) and turns[nearest] < stop - 1:
+                at = turns[nearest]
+                parts[piece].lines.append((flat[begin : at + 1], pair[begin], strong))
+                begin = at
+                nearest += 1
+            parts[piece].lines.append((flat[begin:stop], pair[begin], strong))
+            start = stop
+
+    def turn_cones(self, parts, rows):
+        pieces, cones = self.cones
+        if not pieces:
+            return
+        a, ra, c, rc = cones[:, :3] @ rows.T, cones[:, 3], cones[:, 4:7] @ rows.T, cones[:, 7]
+        way = c - a
+        distance = np.hypot(way[:, 0], way[:, 1])
+        seen = np.flatnonzero(distance > np.abs(ra - rc) + 1e-6)
+        a, ra, c, rc, way, distance = (v[seen] for v in (a, ra, c, rc, way, distance))
+        base, spread = np.arctan2(way[:, 1], way[:, 0]), np.arccos((ra - rc) / distance)
+        corners = []
+        for center, radius, sign in ((a, ra, -1), (c, rc, -1), (c, rc, 1), (a, ra, 1)):
+            x, y = np.cos(base + sign * spread), np.sin(base + sign * spread)
+            corners.append(np.column_stack([center[:, 0] + radius * x, center[:, 1] + radius * y]))
+        found = zip(seen.tolist(), np.stack(corners, 1), a.tolist(), ra.tolist(), c.tolist(), rc.tolist())
+        for i, quad, *cone in found:
+            parts[pieces[i]].masks.append(quad)
+            parts[pieces[i]].solids.append(Cone(*cone))
 
 
 def arrow(b, y, z):
@@ -332,66 +494,57 @@ def arrow(b, y, z):
         b.add([(0, y, z + 0.6), (0, y + s * 0.09, z + 0.46)], (0, 0, 1), True)
 
 
-def lids(shape, t):
-    """Return the upper and lower edge of an eye, t runs from the inner corner to the outer."""
-    arc = math.sqrt(max(0, 1 - t * t))
-    if shape == ALMOND:
-        return 1 - t * t, -0.75 * (1 - t * t)
-    if shape == TALL:  # Nearly a rounded box, a little narrower below.
-        return (1 - t**4) ** 0.6, -((1 - abs(t) ** 2.6) ** 0.6)
-    if shape == SLEEPY:
-        return 0.2 * (1 - t**4), -arc
-    if shape == STRICT:
-        return arc * (0.5 + 0.35 * t), -0.75 * arc
-    if shape == CLOSED:
-        return arc, arc
-    return arc, -arc
-
-
 def eyes(b, f, s):
     """Eyes lie on the skull. The iris is cut by the eyelids."""
     look = eye_look(f)
-    _, _, width, height = eye_base(f)
-    shape = look["shape"]
-    for name, side in (("eyeL", -1), ("eyeR", 1)):
-        tall, wide = (v / 100 for v in s.sizes.get(name, (100, 100)))
-        ru, rv = width * wide, height * tall * HEIGHTS[shape]
-        middle = to_surface(s.local[name], s.ball)
-        n = unit(tuple(x / r**2 for x, r in zip(middle, s.ball)))
-        u, v, _ = frame(n, (0, 1, 0))
-        slant = math.radians(look["tilt"]) * side
-        u, v = turn(u, n, slant), turn(v, n, slant)
+    for name in "LR":
+        eye = Eye(f, s, name)
+        shape, wide, high = eye.shape, eye.wide, eye.high
 
         def draw(points, strong):
-            line = [plus(plus(middle, u, x * side * ru), v, y * rv) for x, y in points]
-            line = [to_surface(p, s.ball) for p in line]
+            line = [eye.point(x, y) for x, y in points]
             b.add(line, [tuple(x / r**2 for x, r in zip(p, s.ball)) for p in line], strong)
 
         steps = [-math.cos(math.pi * i / 24) for i in range(25)]
-        upper = [(t, lids(shape, t)[0]) for t in steps]
-        draw(upper, True)
+        draw([eye.lid(t, True) for t in steps], True)
         if shape == CLOSED:
             continue
-        draw([(t, lids(shape, t)[1]) for t in steps], shape != TALL)
+        draw([eye.lid(t, False) for t in steps], shape != TALL)
         # A circle as wide as the iris, held inside the eyelids.
-        radius = look["iris"] / 100 * (max(ru, rv) if shape != TALL else ru)
-
-        def inside(x, y):
-            x = max(-0.97, min(0.97, x))
-            top, low = lids(shape, x)
-            return x, max(low, min(top, y))
+        radius = look["iris"] / 100 * (max(wide, high) if shape != TALL else wide)
 
         def ring(rx, ry):
             angles = [2 * math.pi * i / 32 for i in range(33)]
-            return [inside(rx / ru * math.cos(a), ry / rv * math.sin(a)) for a in angles]
+            return [eye.inside(rx * math.cos(a), ry * math.sin(a)) for a in angles]
 
-        tall_iris = radius * min(1.25, max(1, rv / ru)) if shape == TALL else radius
+        tall_iris = radius * min(1.25, max(1, high / wide)) if shape == TALL else radius
         if radius > 0.02:
             draw(ring(radius, tall_iris), False)
         if look["pupil"] == CIRCLE:
             draw(ring(radius * 0.45, tall_iris * 0.45), False)
         elif look["pupil"] == SLIT:
             draw(ring(radius * 0.14, tall_iris * 0.75), False)
+
+
+# Where every tuft begins on the cheek: its upper and lower edge.
+ROOTS = {
+    "tuft": ((0.84, -0.06, -0.1), (0.72, -0.48, 0.14)),
+    "tuftLow": ((0.7, -0.44, 0.04), (0.42, -0.72, 0.24)),
+}
+
+
+def fur(b, s):
+    """Two tufts on every cheek, from the ear down to the jaw."""
+    for name, form in s.forms.items():
+        if name[:-1] not in TUFTS:
+            continue
+        side = -1 if name[-1] == "L" else 1
+        roots = [to_surface((side * x, y, z), s.ball) for x, y, z in ROOTS[name[:-1]]]
+        middle = between(*roots)
+        roots = [tuple(v * 0.97 for v in plus(middle, plus(p, middle, -1), s.thick(name))) for p in roots]
+        b.mask([*roots, tuple(v * 0.75 for v in middle), form.place])
+        # In profile the fur lies over the cheek.
+        b.add([roots[0], form.place, roots[1]], (side, 0, 0))
 
 
 # Swellings of the skull: the ball they grow from, in parts of the skull, and the round top.
@@ -469,7 +622,7 @@ def animal(b, f, s, detail):
     tip = plain[-1]
     look, open_jaw = mouth_look(f), jaw_hinge(f, ball)
     toothed, tooth = look["teeth"] != NO_TEETH, 0.1 + 0.28 * tip[2]
-    with b.part((0, 0, 0)):
+    with b.part():
         b.ellipsoid((0, 0, 0), ball)
         brow = circle((0, 0, 0), (0, 0, rz), (rx, 0, 0))
         b.add(brow, brow)
@@ -477,8 +630,9 @@ def animal(b, f, s, detail):
         b.add(middle, middle)
         eyes(b, f, s)
         surface(b, f, s)
+        fur(b, s)
     cover = Skin(ball, rough)
-    with b.part((0, 0, 0)):
+    with b.part():
         # Upper jaw: the top three quarters of the muzzle, closed by a round nose.
         upper = [(z, w, h * 0.8, y + h * 0.2) for z, w, h, y in sections]
         b.loft(rounded(upper))
@@ -564,7 +718,7 @@ def animal(b, f, s, detail):
         if detail:
             arrow(b, tip[3], tip[0] + 0.15)
     if look["open"] >= 12:
-        with b.swung(*open_jaw), b.part((0, -0.4, 0.8)):
+        with b.swung(*open_jaw), b.part():
             # The tongue lies on the lower jaw and is a little shorter.
             middle = smooth(lower)
             body = [(z, w * 0.62, h * 0.4, y + h * 0.8) for z, w, h, y in middle if z > 0.4]
@@ -580,7 +734,7 @@ def crown(b, f, s):
             radii = HORNS[look["horns"]][2]
             names = [n + name for n in ("hornBase", "hornA", "hornB", "hornC")[: len(radii)]]
             points = [s.in_head(n) for n in names]
-            with b.part(*points):
+            with b.part():
                 radii = [r * s.thick(n) for r, n in zip(radii, names)]
                 if look["horns"] == CURLED:
                     *points, radii = zip(*smooth([(*p, r) for p, r in zip(points, radii)], 4))
@@ -599,14 +753,14 @@ def crown(b, f, s):
             spikes = [rim[5], rim[8], edge[5]]
             spikes = [plus(p, plus(p, ear.center, -1), k) for p, k in zip(spikes, (0.35, 0, 0.35))]
             notches = [plus(ear.center, plus(p, ear.center, -1), 0.72) for p in (rim[7], edge[7])]
-            with b.part(ear.center, ear.top):
+            with b.part():
                 corners = [ear.inner, *notches, ear.outer]
                 for left, spike, right in zip(corners, spikes, corners[1:]):
                     b.mask([left, spike, right, ear.center, ear.back])
                 for spike in spikes:
                     b.add([ear.center, spike], None)
             continue
-        with b.part(ear.center, ear.top):
+        with b.part():
             if ear.curved:
                 if len(rim) != len(edge):  # Only one of the edges was pulled in many places.
                     n = max(len(rim), len(edge)) - 1
@@ -638,7 +792,7 @@ def head(b, f, skeleton, detail=True):
 
     third = 2 / 3
     side = math.sqrt(1 - third * third)
-    with b.part((0, 0, 0)):
+    with b.part():
         b.ellipsoid((0, 0, 0), (1, 1, 1))
         jaws = {
             s: [
@@ -710,7 +864,7 @@ def additions(b, s):
         own = radius(bone)
         start = radius(parent) if parent and parent.radius is not None else own * 1.2
         a, c = s.joints[bone.parent], s.joints[bone.name]
-        with b.part(a, c):
+        with b.part():
             b.tube([a, c], (start, own))
             b.ring(c, plus(c, a, -1), own)
 
@@ -757,7 +911,7 @@ def torso(b, f, s, chest, pelvis, sizes):
     """Chest and hips as two masses with a gap, joined by the waist."""
     j, k = s.joints, s.thick
     feral = f["body"] in FERALS
-    with b.part(j["chest"], j["root"]):
+    with b.part():
         for name, axes, size in (("chest", chest, sizes[0]), ("root", pelvis, sizes[1])):
             x, y, z = size = tuple(v * k(name) for v in size)
             with b.placed(j[name], axes, 1):
@@ -775,15 +929,53 @@ def torso(b, f, s, chest, pelvis, sizes):
             ("keel", sizes[0][0] * 0.8 * k("chest")),
             ("withers", sizes[0][0] * 0.7 * k("chest")),
             ("rump", sizes[1][0] * 0.8 * k("root")),
+            ("loin", waist * 0.9),
+            ("groin", waist * 0.9),
+            *(("flank" + n, waist * 0.9) for n in "LR"),
+            *(("rib" + n, sizes[0][0] * 0.75 * k("chest")) for n in "LR"),
+            *(("haunch" + n, sizes[1][0] * 0.7 * k("root")) for n in "LR"),
+            *(("pec" + n, sizes[0][0] * 0.45 * k("chest")) for n in "LR"),
         ):
-            form = s.forms[name]
-            if form.moved:
+            form = s.forms.get(name)
+            if form and form.moved:
+                inner = tuple(v * 0.5 for v in form.base) if name[:3] == "pec" else (0, 0, 0)
                 with b.placed(form.center, form.axes, 1):
-                    b.bump(form, (0, 0, 0), size, size * 0.7, k(name))
+                    b.bump(form, inner, size, size * 0.7, k(name))
         if not feral:  # Shoulders and the root of the neck hold together at any chest size.
             b.tube([j["chest"], j["neck0"]], (0.09 * k("chest"), 0.05 * k("neck0")), False)
             wide = 0.045 * k("chest")
             b.tube([j["shoulderL"], j["neck0"], j["shoulderR"]], (wide, wide, wide), False)
+
+
+def draw_limb(b, f, s, kind, side):
+    """Arm or leg with the muscles that shape its outline."""
+    names, radii = limb(f, kind, side)
+    points = [s.joints[n] for n in names]
+    radii = [r * s.thick(n) for r, n in zip(radii, names)]
+    path, rings = [(points[0], radii[0])], []
+    for i, (a, c) in enumerate(zip(points, points[1:])):
+        for part, (offset, grow) in SWELL.items():
+            whose, index, t, _ = MUSCLES[part]
+            if (whose, index) == (kind, i):
+                form = s.forms[part + side]
+                r = radii[i] + (radii[i + 1] - radii[i]) * t
+                path.append((plus(between(a, c, t), form.world(form.out), offset * r), grow * r))
+        path.append((c, radii[i + 1]))
+        rings.append(len(path) - 1)
+    b.tube(*zip(*path), rings[:-1])
+    for part, (whose, index, t, _) in {**MUSCLES, **JOINTS}.items():
+        form = s.forms[part + side]
+        if whose != kind or not form.moved:
+            continue
+        r = radii[index] + (radii[index + 1] - radii[index]) * t
+        tip = 0.6 * r * s.thick(part + side)
+        with b.placed(form.center, form.axes, 1):
+            if part in JOINTS:
+                b.bump(form, (0, 0, 0), r * 0.9, 0.6 * r, s.thick(part + side))
+            else:  # A muscle swells along the bone.
+                half = 0.34 * math.dist(points[index], points[index + 1])
+                end = plus(form.place, form.out, -tip)
+                b.tube([(0, 0, -half * 0.9), end, (0, 0, half)], [r * 0.7, tip, r * 0.7], False)
 
 
 def body(b, f, s):
@@ -792,12 +984,6 @@ def body(b, f, s):
     kind = f["body"]
     feral, dragon = kind in FERALS, kind in (ANTHRO_DRAGON, DRAGON)
     chest, pelvis, sizes = masses(f, s)
-    if feral and dragon:
-        limbs = {"arm": (0.11, 0.075, 0.05, 0.05), "leg": (0.15, 0.085, 0.045, 0.05)}
-    elif feral:
-        limbs = {"arm": (0.08, 0.055, 0.036, 0.036), "leg": (0.115, 0.062, 0.034, 0.036)}
-    else:
-        limbs = {"arm": (0.06, 0.045, 0.032), "leg": (0.09, 0.056, 0.038, 0.04)}
     torso(b, f, s, chest, pelvis, sizes)
     # The neck ends at the back of the skull, not under it.
     names = [n for n in ("neck0", "neck1", "neck2", "head") if n in j]
@@ -810,14 +996,18 @@ def body(b, f, s):
     else:
         path[-1] = plus(path[-1], s.axes[2], -0.25 * s.scale)
         thick, wide = (0.06, 0.052), [k("neck0")] * 2
-    with b.part(*path):
+    with b.part():
         b.tube(path, [r * w for r, w in zip(thick, wide)])
+        for name in ("neckFront", "neckBack"):
+            form = s.forms[name]
+            if form.moved:
+                size = 0.9 * max(abs(v) for v in form.base)
+                with b.placed(form.center, form.axes, 1):
+                    b.bump(form, (0, 0, 0), size, size * 0.7, k(name))
     any_head(b, f, s, False)
     for side in "LR":
-        arm = [n + side for n in ("shoulder", "elbow", "wrist")] + (["hand" + side] if feral else [])
-        leg = [n + side for n in ("hip", "knee", "ankle")] + (["foot" + side] if kind != HUMAN else [])
-        with b.part(*[j[n] for n in arm]):
-            b.tube([j[n] for n in arm], [r * k(n) for r, n in zip(limbs["arm"], arm)])
+        with b.part():
+            draw_limb(b, f, s, "arm", side)
             wide = k("hand" + side)
             if feral:
                 toe = "toe" + side + "1"
@@ -831,8 +1021,8 @@ def body(b, f, s):
                 with b.placed(between(wrist, tip), axes, 1):
                     b.ellipsoid((0, 0, 0), (0.045 * wide, 0.028 * wide, size * 0.57))
                     b.ellipsoid((0, 0.035 * wide, -size * 0.05), (0.016 * wide, 0.03 * wide, size * 0.3))
-        with b.part(*[j[n] for n in leg]):
-            b.tube([j[n] for n in leg], [r * k(n) for r, n in zip(limbs["leg"], leg)])
+        with b.part():
+            draw_limb(b, f, s, "leg", side)
             wide = k("foot" + side)
             if kind == HUMAN:
                 a, c = j["ankle" + side], j["foot" + side]
@@ -848,7 +1038,7 @@ def body(b, f, s):
         if kind == DRAGON:
             radii = (0.15, 0.125, 0.1, 0.075, 0.052, 0.032, 0.012)
         points = [j["root"]] + [j[n] for n in names]
-        with b.part(*points[1:]):
+        with b.part():
             if f["head"] == RABBIT and not dragon:
                 size = 0.075 * k("tail0")
                 b.ellipsoid(plus(j["root"], d["tail0"], sizes[1][2] + size * 0.6), (size,) * 3)
@@ -871,7 +1061,7 @@ def wing(b, s, side):
         half = between(wrist, tip, 0.45)
         out = unit(plus(half, elbow, -1))
         fingers.append(curve(wrist, plus(half, out, 0.12 * math.dist(wrist, tip)), tip))
-    with b.part(base, elbow, wrist, *tips):
+    with b.part():
         for i, finger in enumerate(fingers):
             r = 0.016 * k(("fingerA", "fingerB", "fingerC")[i] + side)
             b.tube(finger[::3], [r * 1.3, r * 1.15, r, r * 0.7, r * 0.4], False)
@@ -1003,21 +1193,36 @@ def view(f):
     return Rotation(f["yaw"], f["pitch"], f["roll"])
 
 
-def build(f):
-    """Return the lines of the model described by the settings."""
-    b = Builder(view(f))
-    kind = f["kind"]
-    if kind in (HEAD, BODY):
-        s = solve(f)
-        if kind == HEAD:
+scenes = {}
+
+
+def scene(f):
+    """Return the character before it is turned. The last few are kept."""
+    s = solve(f)
+    key = id(s), f["kind"]
+    found = scenes.get(key)
+    if found is None or found[0] is not s:  # Skeletons are kept too, so a number may come again.
+        b = Scene()
+        if f["kind"] == HEAD:
             any_head(b, f, s)
         else:
             body(b, f, s)
             if f["body"] == HUMAN and str(HUMAN) not in f["custom"]:
                 body_marks(b)
         additions(b, s)
-    else:
-        {CUBE: cube, CYLINDER: cylinder, LIGHT: light, BALL: ball, DISC: disc}[kind](b)
+        while len(scenes) > 7:  # Showing what a point moves takes one more for every point.
+            scenes.pop(next(iter(scenes)))
+        found = scenes[key] = s, b.finish()
+    return found[1]
+
+
+def build(f, quick=False):
+    """Return the lines of the model described by the settings."""
+    kind, rotation = f["kind"], view(f)
+    if kind in (HEAD, BODY):
+        return scene(f).project(rotation, quick)
+    b = Builder(rotation)
+    {CUBE: cube, CYLINDER: cylinder, LIGHT: light, BALL: ball, DISC: disc}[kind](b)
     return b.figure
 
 

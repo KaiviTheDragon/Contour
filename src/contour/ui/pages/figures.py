@@ -1,11 +1,20 @@
-"""Models part of the helpers page: heads, poseable bodies and simple shapes."""
+"""Models page: heads, poseable bodies and simple shapes."""
 
-from PySide6.QtWidgets import QGridLayout, QInputDialog, QMenu, QMessageBox, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QGridLayout,
+    QInputDialog,
+    QMenu,
+    QMessageBox,
+    QSizePolicy,
+    QStackedWidget,
+    QWidget,
+)
 
 from contour.core import editing, skeleton
 from contour.core.figures import BODY, HEAD
 from contour.core.skeleton import PERSON
 from contour.outputs import krita
+from contour.ui.drawing import SHADES
 from contour.ui.figures import (
     BODIES,
     HEADS,
@@ -15,13 +24,15 @@ from contour.ui.figures import (
     FigureEditor,
     FigurePreview,
     choose_body,
+    choose_detail,
+    choose_zone,
     load,
     wrap,
 )
 from contour.ui.follow import mirror, settle
-from contour.ui.parts import MouthPanel, PartPanel
+from contour.ui.parts import ZONES, MouthPanel, PartPanel
 from contour.ui.style import SUB
-from contour.ui.widgets import add, box, btn, card, check, combo, head, label, note, row, slider
+from contour.ui.widgets import add, box, btn, card, check, combo, head, label, note, row, scroll, slider, tool
 
 KEYS = ["Нет"] + [f"Кнопка {i}" for i in range(1, 9)]
 POINTS = (
@@ -37,7 +48,14 @@ NOTES = [
     "Поперечная линия — глаза, продольная — середина лица, пунктир — обратная сторона.",
     "Круг с двумя линиями без обратной стороны. Где линии пересекаются, туда и смотрит персонаж.",
 ]
-PARTS = {"muzzle": "Морда", "ears": "Уши", "horns": "Рога", "neck": "Шея", "tail": "Хвост", "wings": "Крылья"}
+PARTS = {
+    "muzzle": "Длина морды",
+    "ears": "Размер ушей",
+    "horns": "Размер рогов",
+    "neck": "Длина шеи",
+    "tail": "Длина хвоста",
+    "wings": "Размер крыльев",
+}
 
 
 def parts(f):
@@ -78,19 +96,23 @@ class FiguresPage:
         self.figureView.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.figureCheck = check("Показывать модель на холсте", f["on"], lambda v: shop.change({"on": v}))
         views = btn("Ракурс", lambda: self.figureMenu(views, VIEWS, self.setView))
-        self.undoButton = btn("Отменить", shop.undo)
-        self.goneButton = btn("Убрать", lambda: self.figureCheck.setChecked(False))
-        self.goneButton.setToolTip("Убрать модель с холста")
+        self.undoButton = tool(0xE7A7, "Отменить (Ctrl+Z)", shop.undo)
+        self.redoButton = tool(0xE7A6, "Вернуть (Ctrl+Shift+Z)", shop.redo)
+        self.goneButton = tool(0xED1A, "Убрать модель с холста", lambda: self.figureCheck.setChecked(False))
         controls = [views]
         closer = []
-        self.detailButton = None
+        self.detailButton = self.zoneChoice = self.shadeChoice = None
         if f["kind"] in (HEAD, BODY):
-            detail = btn("Все точки", lambda: shop.change({"detail": detail.isChecked()}))
+            detail = btn("Все точки", lambda: shop.change(choose_detail(detail.isChecked())))
             detail.setObjectName("tab")
             detail.setCheckable(True)
             detail.setChecked(f["detail"])
             detail.setToolTip("Подбородок, нос, брови, скулы, спина, живот, пальцы и другие мелкие части")
-            closer.append(detail)
+            self.zoneChoice = combo(ZONES, f["zone"], lambda i: shop.change(choose_zone(i)))
+            self.zoneChoice.setToolTip("Какие точки показывать. Так в нужную легче попасть")
+            self.shadeChoice = combo(SHADES, f["shade"], lambda i: shop.change({"shade": i}))
+            self.shadeChoice.setToolTip("Как показать модель (Z)")
+            closer += [self.shadeChoice, self.zoneChoice, detail]
             self.detailButton = detail
         if f["kind"] == BODY:
             poses = btn("Поза", lambda: self.figureMenu(poses, self.poseNames(), shop.preset))
@@ -98,21 +120,29 @@ class FiguresPage:
             zoom = btn("Голова ближе", self.zoomHead)
             zoom.setObjectName("tab")
             zoom.setCheckable(True)
-            closer.append(zoom)
+            controls.append(zoom)
             self.zoomButton = zoom
         preview = card(
-            row(head("Модель"), 1, *closer, combo(KINDS, f["kind"], lambda i: shop.change({"kind": i}))),
+            row(combo(KINDS, f["kind"], lambda i: shop.change({"kind": i})), 1, *closer),
             self.figureView,
-            row(*controls, self.undoButton, 1, self.goneButton, btn("На холст", self.editFigure, True)),
+            row(
+                *controls,
+                1,
+                self.undoButton,
+                self.redoButton,
+                self.goneButton,
+                btn("На холст", self.editFigure, True),
+            ),
             note(NOTES[f["kind"]]),
         )
         preview.layout().setStretch(1, 1)
-        right = box()
+        preview.layout().itemAt(2).layout().setSpacing(8)
+        looks = box()
         self.characterBox = self.partPanel = None
         if f["kind"] in (HEAD, BODY):
             self.characterBox = self.characterCard()
             self.partPanel = PartPanel(shop)
-            add(right, self.characterBox, self.partPanel)
+            add(looks, self.characterBox, self.partPanel, 1)
         self.tilt = slider(
             "Наклон модели", round(f["roll"]), -180, 180, "°", lambda v: shop.change({"roll": v})
         )
@@ -120,16 +150,22 @@ class FiguresPage:
         follow.setToolTip("Модель поворачивается, двигается и меняет размер вместе с рисунком")
         pin = check("Закрепить: только картинка", f["light"], lambda v: shop.change({"light": v}))
         pin.setToolTip("Модель едет за холстом готовой картинкой. Пока вы рисуете, Contour не трогает Krita")
+        solid = check("Заливка на холсте", f["solid"], lambda v: shop.change({"solid": v}))
+        solid.setToolTip("Показывать над рисунком тот же вид, что и здесь. Без неё видны только линии")
+        motion = check("Плавное появление", f["motion"], lambda v: shop.change({"motion": v}))
+        motion.setToolTip("Модель собирается и прорисовывается сама, позы и ракурсы меняются плавно")
         self.canvasState = label("", 13, SUB, 400, True)
         self.updateButton = btn("Обновить и перезапустить Krita", self.updateKrita, True)
         self.updateButton.hide()
         self.matchButton = btn("По рисунку", self.matchFigure)
         self.matchButton.setToolTip("Отметьте на рисунке глаза, нос и уши: голова подстроится под него сама")
         place = card(
-            row(head("На холсте"), 1, *([self.matchButton] if f["kind"] == HEAD else [])),
+            row(head("Положение"), 1, *([self.matchButton] if f["kind"] == HEAD else [])),
             self.figureCheck,
             follow,
             pin,
+            *([solid] if f["kind"] in (HEAD, BODY) else []),
+            motion,
             self.canvasState,
             self.updateButton,
             row(
@@ -144,15 +180,35 @@ class FiguresPage:
             row(label("Кнопка: настроить"), 1, combo(KEYS, f["edit"], lambda i: shop.change({"edit": i}))),
         )
         self.syncCanvas()
-        columns = row(preview, add(right, place, 1))
+        # What the character looks like and how it lies on the canvas are two separate tasks.
+        self.figureTabs, self.figureSides = [], QStackedWidget()
+        sides = [("Персонаж", looks)] if self.characterBox else []
+        for i, (name, column) in enumerate([*sides, ("На холсте", add(box(), place, 1))]):
+            self.figureSides.addWidget(scroll(column))
+            tab = btn(name, lambda n=i: self.showFigureTab(n))
+            tab.setObjectName("tab")
+            tab.setCheckable(True)
+            self.figureTabs.append(tab)
+        self.showFigureTab(min(self.figureTab, len(self.figureTabs) - 1), False)
+        right = QWidget()
+        right.setLayout(add(box(), row(*self.figureTabs, 1), self.figureSides))
+        right.setFixedWidth(392)
+        columns = row(preview, right)
         columns.setStretch(0, 1)
-        columns.setStretch(1, 1)
         # A widget without a parent must only be hidden: showing it would open a window.
         if self.partPanel:
             (self.partPanel if shop.part is None else self.characterBox).hide()
         self.undoButton.setEnabled(bool(shop.history))
+        self.redoButton.setEnabled(bool(shop.undone))
         self.goneButton.setEnabled(f["on"])
         return columns
+
+    def showFigureTab(self, n, remember=True):
+        if remember:
+            self.figureTab = n
+        self.figureSides.setCurrentIndex(n)
+        for i, tab in enumerate(self.figureTabs):
+            tab.setChecked(i == n)
 
     def zoomHead(self):
         self.figureView.near = not self.figureView.near
@@ -167,7 +223,7 @@ class FiguresPage:
         saved = btn("Мои персонажи", lambda: self.characterMenu(saved))
         styles = btn("Стиль", lambda: self.figureMenu(styles, editing.STYLES, shop.style))
         styles.setToolTip("Готовый вид глаз, морды и пропорций. Поза и добавленные круги останутся")
-        rows = [row(head("Персонаж"), 1, styles, saved)]
+        rows = [row(head("Внешность"), 1, styles, saved)]
         if f["kind"] == BODY:
             bodies = combo(BODIES, f["body"], lambda i: shop.change(choose_body(i, f["head"])))
         heads = combo(HEADS, f["head"], lambda i: shop.change({"head": i}))
@@ -236,7 +292,7 @@ class FiguresPage:
 
     def setView(self, name):
         yaw, pitch = VIEWS[name]
-        self.workshop.change({"yaw": yaw, "pitch": pitch, "roll": 0})
+        self.workshop.leap({"yaw": yaw, "pitch": pitch, "roll": 0})
 
     def showPart(self):
         """Show the panel of the selected part in place of the whole character."""
@@ -248,6 +304,8 @@ class FiguresPage:
                 old, new = new, old
             old.hide()
             new.show()
+            if chosen:
+                self.showFigureTab(0)
 
     def figureChanged(self):
         """React to any change of the model, made on the page or over the canvas."""
@@ -269,6 +327,14 @@ class FiguresPage:
         text.itemAt(text.count() - 1).widget().setText(f"{round(f['roll'])}°")
         if self.detailButton:
             self.detailButton.setChecked(f["detail"])
+            self.zoneChoice.blockSignals(True)
+            self.zoneChoice.setCurrentIndex(f["zone"])
+            self.zoneChoice.blockSignals(False)
+            self.shadeChoice.blockSignals(True)
+            self.shadeChoice.setCurrentIndex(f["shade"])
+            self.shadeChoice.blockSignals(False)
+        self.figureView.setUpdatesEnabled(not self.figureEditor)  # It is behind the editor now.
+        self.redoButton.setEnabled(bool(self.workshop.undone))
         self.undoButton.setEnabled(bool(self.workshop.history))
         self.figures.apply(f, self.qscreen(), bool(self.figureEditor))
         self.follow()

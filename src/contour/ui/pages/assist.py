@@ -1,6 +1,4 @@
-"""Drawing helpers page: straight lines, adaptive smoothing, guides and models."""
-
-from PySide6.QtWidgets import QStackedWidget, QWidget
+"""Drawing helpers page: straight lines, adaptive smoothing and guides."""
 
 from contour.core.assist import STEPS
 from contour.ui.guides import KINDS, AreaPicker
@@ -11,29 +9,6 @@ KEYS = ["Нет"] + [f"Кнопка {i}" for i in range(1, 9)]
 
 class AssistPage:
     def assistPage(self):
-        parts = QStackedWidget()
-        tabs = []
-
-        def show(n):
-            self.assistTab = n
-            parts.setCurrentIndex(n)
-            for i, tab in enumerate(tabs):
-                tab.setChecked(i == n)
-
-        for i, (title, content) in enumerate(
-            (("Линии и сетка", self.linesPage), ("Голова и модели", self.figuresPage))
-        ):
-            page = QWidget()
-            page.setLayout(content())
-            parts.addWidget(page)
-            tab = btn(title, lambda n=i: show(n))
-            tab.setObjectName("tab")
-            tab.setCheckable(True)
-            tabs.append(tab)
-        show(self.assistTab)
-        return add(box(), row(*tabs, 1), parts)
-
-    def linesPage(self):
         g = self.guide
         line = card(
             head("Прямая линия"),

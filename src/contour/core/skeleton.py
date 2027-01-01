@@ -49,8 +49,32 @@ HEAD_FORMS += (
 EDGES = {"Root": 0, "Low": 0.25, "": 0.5, "High": 0.75}
 EAR_FORMS = (*(edge + part for edge in ("earRim", "earEdge") for part in EDGES), "earBend")
 HEAD_FORMS += EAR_FORMS
+# Corners of the eye and its lids, in the axes of the eye; tips of the fur on the cheeks.
+EYE_FORMS = ("lidIn", "lidOut", "lidTop", "lidLow")
+TUFTS = ("tuft", "tuftLow")
+HEAD_FORMS += EYE_FORMS + TUFTS
 SYMMETRIC = ("noseWing", "pad", "jowl", "snout")  # Widths of the muzzle: both sides always change together.
-BODY_FORMS = ("waist", "belly", "keel", "withers", "rump")
+BODY_FORMS = ("waist", "belly", "keel", "withers", "rump", "loin", "groin", "neckFront", "neckBack")
+BODY_FORMS += ("rib", "flank", "haunch", "pec")
+# Landmarks of arms and legs: limb, its bone, part of the bone's length, side.
+# Bulges of muscles lie along a bone, points of joints stick out of it.
+FRONT, BACK, OUT = range(3)
+MUSCLES = {
+    "bicep": ("arm", 0, 0.42, FRONT),
+    "tricep": ("arm", 0, 0.5, BACK),
+    "forearm": ("arm", 1, 0.28, OUT),
+    "thigh": ("leg", 0, 0.38, FRONT),
+    "ham": ("leg", 0, 0.45, BACK),
+    "shin": ("leg", 1, 0.45, FRONT),
+    "calf": ("leg", 1, 0.3, BACK),
+}
+JOINTS = {
+    "deltoid": ("arm", 0, 0, OUT),
+    "elbowTip": ("arm", 1, 0, BACK),
+    "kneeTip": ("leg", 1, 0, FRONT),
+    "hock": ("leg", 1, 1, BACK),
+}
+BODY_FORMS += (*MUSCLES, *JOINTS)
 FORMS = HEAD_FORMS + BODY_FORMS
 REACH = {"head": 1.5, "body": 0.5}  # The longest shift, in head radii and in model units.
 
@@ -165,6 +189,8 @@ SNOUTS = {
 NO_TEETH, FANGS, ALL_TEETH = range(3)
 MOUTH = {"shape": USUAL, "open": 0, "height": 100, "jaw": 100, "teeth": FANGS}
 MOUTH_RANGES = {"shape": (0, 6), "open": (0, 100), "height": (50, 200), "jaw": (50, 250), "teeth": (0, 2)}
+# Fur on the cheeks: how long it is, in head radii.
+FUR = {WOLF: 0.24, FOX: 0.3, CAT: 0.14}
 LEAN = 60  # The most that a head leans to a shoulder.
 MUZZLE = 0.45  # Where the muzzle starts, in head radii.
 
@@ -445,6 +471,72 @@ class Ear:
         return result
 
 
+class Eye:
+    """Place, axes and lids of one eye in head radii."""
+
+    def __init__(self, f, s, name):
+        side = -1 if name == "L" else 1
+        look = eye_look(f)
+        _, _, width, height = eye_base(f)
+        tall, wide = (v / 100 for v in s.sizes.get("eye" + name, (100, 100)))
+        self.shape = look["shape"]
+        self.side, self.ball = side, s.ball
+        self.wide, self.high = width * wide, height * tall * HEIGHTS[self.shape]
+        self.middle = to_surface(s.local["eye" + name], s.ball)
+        n = unit(tuple(x / r**2 for x, r in zip(self.middle, s.ball)))
+        u, v, _ = frame(n, (0, 1, 0))
+        slant = math.radians(look["tilt"]) * side
+        self.axes = turn(u, n, slant), turn(v, n, slant), n
+
+        def moved(part):
+            x, y, _ = s.shifts.get(part + name, (0, 0, 0))
+            return x * side, y  # Outward and up.
+
+        least = 0.25 * self.wide
+        (x, self.inUp), (z, self.outUp) = moved("lidIn"), moved("lidOut")
+        self.inner, self.outer = max(least, self.wide - x), max(least, self.wide + z)
+        self.top, self.low = moved("lidTop"), moved("lidLow")
+
+    def lid(self, t, upper):
+        """Return a point of an eyelid, t runs from the inner corner (-1) to the outer one (1)."""
+        x, y = self.top if upper else self.low
+        x = self.across(t) + x * (1 - t * t)
+        return x, self.corner(t) + lids(self.shape, t)[0 if upper else 1] * self.high + y * (1 - t * t)
+
+    def across(self, t):
+        return t * (self.outer if t > 0 else self.inner)
+
+    def corner(self, t):
+        return (self.outUp if t > 0 else self.inUp) * t * t
+
+    def inside(self, x, y):
+        """Keep a point of the iris between the lids."""
+        t = max(-0.97, min(0.97, x / (self.outer if x > 0 else self.inner)))
+        top, low = self.lid(t, True)[1], self.lid(t, False)[1]
+        return self.across(t), max(low, min(top, y))
+
+    def point(self, x, y):
+        """Lay a point of the eye on the skull."""
+        u, v, _ = self.axes
+        return to_surface(plus(plus(self.middle, u, x * self.side), v, y), self.ball)
+
+
+def lids(shape, t):
+    """Return the upper and lower edge of an eye, t runs from the inner corner to the outer."""
+    arc = math.sqrt(max(0, 1 - t * t))
+    if shape == ALMOND:
+        return 1 - t * t, -0.75 * (1 - t * t)
+    if shape == TALL:  # Nearly a rounded box, a little narrower below.
+        return (1 - t**4) ** 0.6, -((1 - abs(t) ** 2.6) ** 0.6)
+    if shape == SLEEPY:
+        return 0.2 * (1 - t**4), -arc
+    if shape == STRICT:
+        return arc * (0.5 + 0.35 * t), -0.75 * arc
+    if shape == CLOSED:
+        return arc, arc
+    return arc, -arc
+
+
 def head_key(f):
     return f"h{f['head']}"
 
@@ -553,8 +645,26 @@ def lean(f):
     return f["custom"].get(str(f["body"]), {}).get("lean", 0)
 
 
+PROPORTIONS = ("kind", "head", "body", "muzzle", "ears", "horns", "neck", "tail", "wings")
+solved = {}
+
+
 def solve(f):
-    """Put all joints in place for the current character and pose."""
+    """Put all joints in place for the current character and pose.
+
+    The result does not depend on the view and is shared: nobody may change it. One frame
+    asks for it about ten times.
+    """
+    key = repr([f[k] for k in PROPORTIONS]), repr(f["custom"])
+    found = solved.get(key)
+    if found is None:
+        while len(solved) > 15:
+            solved.pop(next(iter(solved)))
+        found = solved[key] = _solve(f)
+    return found
+
+
+def _solve(f):
     skeleton = Skeleton({}, {}, {}, {}, {}, ((1, 0, 0), (0, 1, 0), (0, 0, 1)), 1.0, skull(f))
 
     def grow(found, key):
@@ -922,11 +1032,38 @@ def head_forms(f, s):
         place = cover.beside(side, y - 0.42 * h + shift[1], middle)
         base = cover.beside(side, y - 0.42 * h, middle)
         add("lipMid" + name, base, (side, -0.1, 0.1), place)
+        for part, (base, out) in tufts(f, side).items():
+            place = plus(base, s.shifts.get(part + name, (0, 0, 0)))
+            k = math.sqrt(sum((v / r) ** 2 for v, r in zip(place, ball)))
+            add(part + name, base, out, place if k >= 1 else tuple(v / k for v in place))
+
+    def model(axes):
+        """Turn axes inside the head into the model's axes."""
+        return tuple(tuple(sum(a[i] * k for a, k in zip(s.axes, v)) for i in range(3)) for v in axes)
+
     for name in "LR":
+        eye = Eye(f, s, name)
+        side = eye.side
+        center = plus(s.joints["head"], model([eye.middle])[0], s.scale)
+        for part, spot, out in (
+            ("lidIn", eye.lid(-1, True), (-side, 0, 0.6)),
+            ("lidOut", eye.lid(1, True), (side, 0, 0.6)),
+            ("lidTop", eye.lid(0, True), (0, 1, 0.6)),
+            ("lidLow", eye.lid(0, False), (0, -1, 0.6)),
+        ):
+            if part == "lidLow" and eye.shape == CLOSED:
+                continue
+            way = plus(eye.point(*spot), eye.middle, -1)
+            place = tuple(dot(axis, way) for axis in eye.axes)
+            base = plus(place, s.shifts.get(part + name, (0, 0, 0)), -1)
+            moved = part + name in s.shifts
+            result[part + name] = Form(
+                head_key(f), center, model(eye.axes), s.scale, base, place, unit(out), moved
+            )
         if "ear" + name not in s.joints:
             continue
         ear = Ear(f, s, name)
-        axes = tuple(tuple(sum(a[i] * k for a, k in zip(s.axes, v)) for i in range(3)) for v in ear.axes)
+        axes = model(ear.axes)
         side = -1 if name == "L" else 1
         points = {"earBend": (plus(ear.bend, ear.way(s.shifts.get("earBend" + name, (0, 0, 0)))), (0, 0, 1))}
         for edge, line, out in zip(("earRim", "earEdge"), ear.edges(s, name), (-side, side)):
@@ -943,6 +1080,22 @@ def head_forms(f, s):
             base = plus(place, s.shifts.get(part + name, (0, 0, 0)), -1)
             center, moved = s.joints["earBase" + name], part + name in s.shifts
             result[part + name] = Form(head_key(f), center, axes, s.scale, base, place, out, moved)
+    return result
+
+
+def tufts(f, side):
+    """Return the usual tips of the fur on a cheek and the ways it grows."""
+    long, ball = FUR.get(f["head"]), skull(f)
+    if not long:
+        return {}
+    result = {}
+    for name, root, way in (
+        ("tuft", (0.8, -0.3, -0.02), (0.6, -0.74, -0.3)),
+        ("tuftLow", (0.6, -0.62, 0.08), (0.36, -0.9, -0.2)),
+    ):
+        root = to_surface((side * root[0], *root[1:]), ball)
+        way = unit((side * way[0], *way[1:]))
+        result[name] = plus(root, way, long), way
     return result
 
 
@@ -1002,7 +1155,72 @@ def body_forms(f, s):
         add("keel", j["chest"], chest, (0, 0, top[2]), (0, 0, 1))
         add("withers", j["chest"], chest, (0, 0.5 * top[1], -0.86 * top[2]), (0, 0.4, -0.9))
         add("rump", j["root"], pelvis, (0, -0.3 * low[1], -0.95 * low[2]), (0, -0.2, -1))
+    # The loin is behind the ribs, the belly is pulled up towards the hips below it.
+    last = plus(middle, plus(j["root"], middle, -1), 0.5)
+    add("loin", middle, chest, (0, waist, 0) if feral else (0, 0, -waist), (0, 1, 0) if feral else (0, 0, -1))
+    add("groin", last, pelvis, (0, -waist, 0) if feral else (0, 0, waist), (0, -1, 0) if feral else (0, 0, 1))
+    way = plus(j["head"], j["neck0"], -1)
+    if feral:
+        way = plus(way, unit(s.world["gaze"]), -0.06)
+    at = plus(j["neck0"], way, 0.45)
+    axes = frame(way, chest[2])
+    r = {DRAGON: 0.12, FERAL: 0.11}.get(f["body"], 0.056) * s.thick("neck0")
+    add("neckFront", at, axes, (0, r, 0), (0, 1, 0))
+    add("neckBack", at, axes, (0, -r, 0), (0, -1, 0))
+    for name, side in (("L", -1), ("R", 1)):
+        out = side, 0, 0
+        add("rib" + name, j["chest"], chest, (side * top[0], 0, 0), out)
+        add("flank" + name, middle, chest, (side * waist, 0, 0), out)
+        add("haunch" + name, j["root"], pelvis, (side * low[0], 0, 0), out)
+        if not feral:
+            place = side * 0.5 * top[0], 0.15 * top[1], 0.85 * top[2]
+            add("pec" + name, j["chest"], chest, place, (side * 0.3, 0, 1))
+        for part, (kind, index, t, way) in {**MUSCLES, **JOINTS}.items():
+            names, radii = limb(f, kind, name)
+            a, c = (j[n] for n in names[index : index + 2])
+            ra, rc = (r * s.thick(n) for r, n in zip(radii[index:], names[index : index + 2]))
+            r = ra + (rc - ra) * t
+            if part in SWELL:
+                offset, grow = SWELL[part]
+                r *= offset + grow
+            axes = limb_axes(f, s, kind, name, index, chest if kind == "arm" else pelvis)
+            way = out if way == OUT else (0, 1 if way == FRONT else -1, 0)
+            add(part + name, plus(a, plus(c, a, -1), t), axes, tuple(r * v for v in way), way)
     return result
+
+
+# Muscles that are always drawn: how far they lie from the bone and their thickness, in radii of the limb.
+SWELL = {"bicep": (0.08, 1.06), "thigh": (0.1, 1.06), "calf": (0.26, 1.02)}
+
+
+def limb(f, kind, side):
+    """Return the joints of an arm or a leg and its thickness at each of them."""
+    body = f["body"]
+    if body == DRAGON:
+        radii = {"arm": (0.11, 0.075, 0.05, 0.05), "leg": (0.15, 0.085, 0.045, 0.05)}[kind]
+    elif body == FERAL:
+        radii = {"arm": (0.08, 0.055, 0.036, 0.036), "leg": (0.115, 0.062, 0.034, 0.036)}[kind]
+    else:
+        radii = {"arm": (0.06, 0.045, 0.032), "leg": (0.09, 0.056, 0.038, 0.04)}[kind]
+    if kind == "arm":
+        names = ("shoulder", "elbow", "wrist", *(["hand"] if body in FERALS else []))
+    else:
+        names = ("hip", "knee", "ankle", *(["foot"] if body != HUMAN else []))
+    return [n + side for n in names], radii[: len(names)]
+
+
+def limb_axes(f, s, kind, side, index, trunk):
+    """Return side, front and direction of a bone. Knees bend forward and elbows back."""
+    names, _ = limb(f, kind, side)
+    start, middle, end = (s.joints[n] for n in names[:3])
+    way = unit(plus(end, start, -1))
+    bend = plus(middle, start, -1)
+    bend = plus(bend, way, -dot(bend, way))
+    # A straight limb looks where the body does.
+    front = plus(trunk[2], bend, 8 if kind == "leg" else -8)
+    along = unit(plus(s.joints[names[index + 1]], s.joints[names[index]], -1))
+    front = plus(front, along, -dot(front, along))
+    return frame(along, unit(front) if dot(front, front) > 1e-6 else trunk[1])
 
 
 def waist_size(s, sizes):

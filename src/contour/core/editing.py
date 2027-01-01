@@ -11,6 +11,7 @@ from .skeleton import (
     ALMOND,
     CIRCLE,
     EAR_FORMS,
+    EYE_FORMS,
     HEAD,
     HEIGHTS,
     HUMAN,
@@ -104,6 +105,8 @@ def shape(f, name, shift, mirror=False):
     x, y, z = shift
     if name[:-1] in SYMMETRIC:
         mirror, z = True, 0
+    if name[:-1] in EYE_FORMS:  # They stay on the skull.
+        z = 0
     if name in ("noseTop", "under") or name[:-1] == "lipMid":  # Only up and down.
         x = z = 0
     k = min(1, most / max(math.sqrt(dot(shift, shift)), 1e-9))
@@ -171,7 +174,7 @@ def add(f, parent, mirror=False):
         way, step, radius = unit((0, 1, -0.2)), 1.5 if on_head else 0.35, 0.14 if on_head else 0.05
     sides = [("", parent, way)]
     if twin(parent):
-        side = re.search("[LR]", parent)[0]
+        side = re.fullmatch(r".*([LR])\d?", parent)[1]  # "earRimLowL" is on the left.
         sides = [(side, parent, way)]
         if mirror and twin(parent) in s.joints:
             sides.append((twin(side), twin(parent), (-way[0], way[1], way[2])))

@@ -11,14 +11,13 @@ import win32api
 import win32gui
 import win32process
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt, QTimer
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QLabel,
     QMenu,
     QMessageBox,
-    QSlider,
     QStackedWidget,
     QSystemTrayIcon,
     QWidget,
@@ -43,6 +42,7 @@ from contour.ui.follow import Follower, local
 from contour.ui.guides import KINDS as GUIDES
 from contour.ui.guides import Guides
 from contour.ui.guides import load as load_guides
+from contour.ui.motion import Motion
 from contour.ui.pages.assist import AssistPage
 from contour.ui.pages.buttons import ButtonsPage
 from contour.ui.pages.canvas import CanvasPage
@@ -54,11 +54,24 @@ from contour.ui.pages.profiles import ProfilesPage
 from contour.ui.pages.screen import ScreenPage
 from contour.ui.pages.touch import TouchPage
 from contour.ui.style import ACC, INK, SUB
-from contour.ui.widgets import add, box, btn, card, check, combo, icon, label, row
+from contour.ui.widgets import Bar, add, box, btn, card, check, combo, icon, label, row
 from contour.ui.workshop import Workshop
 
-PEN, LOG, ASSISTANTS = 7, 8, 9  # Page numbers.
-DISCORD = {0: CANVAS, 3: "calibration", PEN: "pen", ASSISTANTS: "assist"}  # Scenes of the pages.
+PEN, LOG, ASSISTANTS, MODELS = 7, 8, 9, 10  # Page numbers.
+# The side menu: what is used while drawing, then the test canvas, settings at the bottom.
+MENU = {
+    "В РЕДАКТОРАХ": (PEN, MODELS, ASSISTANTS, 1, 4),
+    "ПРОБНЫЙ ХОЛСТ": (0, 6, 2, 3),
+    "": (LOG, 5),
+}
+NO_PROFILE = (5, LOG, MODELS)  # Nothing here belongs to a profile.
+DISCORD = {
+    0: CANVAS,
+    3: "calibration",
+    PEN: "pen",
+    ASSISTANTS: "assist",
+    MODELS: "assist",
+}  # Scenes of the pages.
 BUTTONS = [f"Кнопка {i}" for i in range(1, 9)] + ["Ближняя", "Дальняя", "Торец"]
 
 
@@ -111,9 +124,11 @@ class MainWindow(
         self.figure = self.cfg["figure"] = load_figure(self.cfg.get("figure"))
         self.workshop = Workshop(self.figure)
         self.characters = self.cfg["characters"] = load_characters(self.cfg.get("characters"))
+        if testing:  # Tests and screenshots need the final picture at once.
+            Motion.allowed = False
         self.figures = FigureLayer(self.follower)
         self.figureEditor = None
-        self.assistTab = 0
+        self.figureTab = 0
         self.initial = copy.deepcopy(self.cfg)
         self.profiles = self.cfg.setdefault("profiles", {"Общий": copy.deepcopy(DEFAULT)})
         self.name = self.cfg.get("current", "Общий")
@@ -136,7 +151,18 @@ class MainWindow(
         self.discord = None
         self.shell = box(True, 0)
         self.setLayout(self.shell)
-        self.resize(1130, 790)
+        self.resize(1200, 800)
+        self.keys = {}
+        for i, n in enumerate([n for group in MENU.values() for n in group][:9]):
+            self.keys[n] = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, lambda page=n: self.go(page))
+        self.figureKeys = [
+            QShortcut(QKeySequence(key), self, act)
+            for key, act in (
+                ("Ctrl+Z", self.workshop.undo),
+                ("Ctrl+Shift+Z", self.workshop.redo),
+                ("Ctrl+Y", self.workshop.redo),
+            )
+        ]
         self.build()
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip("Contour")
@@ -287,32 +313,38 @@ class MainWindow(
             "Калибровка",
             "Профили",
             "Настройки",
-            "Действия кнопок",
+            "Кнопки холста",
             "Перо",
             "Журнал",
-            "Помощники",
+            "Линии и сетка",
+            "Модели",
         ]
-        glyphs = [0xE76D, 0xE765, 0xE815, 0xE7F4, 0xE77B, 0xE713, 0xE8EE, 0xEDC6, 0xE81C, 0xE82F]
+        glyphs = [0xE76D, 0xE765, 0xE815, 0xE7F4, 0xE8F1, 0xE713, 0xE8EE, 0xEDC6, 0xE81C, 0xE80A, 0xE77B]
         for i, title in enumerate(titles):
             b = btn("  " + title, lambda n=i: self.go(n))
             b.setObjectName("nav")
             b.setCheckable(True)
             b.setIcon(icon(glyphs[i], SUB))
             b.setIconSize(QSize(21, 21))
+            if i in self.keys:
+                b.setToolTip(f"{title} · {self.keys[i].key().toString()}")
             self.nav.append(b)
-        for group, indices in [
-            ("В РЕДАКТОРАХ", (PEN, ASSISTANTS, 1, 4)),
-            ("ПРОВЕРКА РИСОВАНИЯ", (0, 6, 2, 3)),
-        ]:
-            left.addSpacing(20)
-            add(left, row(label("   " + group, 11, SUB, 650), 1), *[self.nav[i] for i in indices])
-        left.addSpacing(16)
-        add(left, self.nav[5], self.nav[LOG])
+        for group, indices in MENU.items():
+            left.addSpacing(16)
+            if group:
+                add(left, row(label("   " + group, 11, SUB, 650), 1))
+            else:  # Settings stay at the bottom, where Windows programs keep them.
+                left.addStretch(1)
+            add(left, *[self.nav[i] for i in indices])
         self.status = label("●  Подключён" if self.dev else "Поиск пера…", 13, ACC)
         self.deviceName = label("", 15, INK, 650)
         self.deviceId = label("", 12, SUB)
         self.showDevice()
-        add(left, 1, card(self.deviceName, self.status, self.deviceId))
+        device = card(self.deviceName, self.status, self.deviceId)
+        device.layout().setContentsMargins(16, 12, 16, 12)
+        device.layout().setSpacing(4)
+        left.addSpacing(8)
+        add(left, device)
         main = QWidget()
         v = box(False, 17, 26)
         main.setLayout(v)
@@ -328,7 +360,11 @@ class MainWindow(
         self.scope.setStyleSheet(
             'background:#203b3c;color:#79ecd3;font:600 12px "Segoe UI";padding:5px;border-radius:8px'
         )
-        add(v, row(self.title, self.scope, 1, label("Профиль", 13, SUB), self.profile))
+        self.profileName = label("Профиль", 13, SUB)
+        self.profile.setToolTip(
+            "Перо, кнопки и прямая линия хранятся в профиле отдельно для каждой программы"
+        )
+        add(v, row(self.title, self.scope, 1, self.profileName, self.profile))
         self.pages = QStackedWidget()
         v.addWidget(self.pages, 1)
         for fn in [
@@ -342,6 +378,7 @@ class MainWindow(
             self.penPage,
             self.journalPage,
             self.assistPage,
+            self.figuresPage,
         ]:
             q = QWidget()
             q.setLayout(fn())
@@ -362,17 +399,26 @@ class MainWindow(
     def go(self, n):
         self.scope.setVisible(n in (0, 2, 3, 6))
         self.index = n
+        for widget in (self.profileName, self.profile):
+            widget.setVisible(n not in NO_PROFILE)
+        # On the test canvas its own keys come first.
+        for key in self.keys.values():
+            key.setEnabled(n != 0 or key.key().toString() not in self.localKeys())
+        for key in self.figureKeys:
+            key.setEnabled(n == MODELS)
         self.pages.setCurrentIndex(n)
         self.title.setText(self.nav[n].text().strip())
         for j, b in enumerate(self.nav):
             b.setChecked(j == n)
+            if b.hasFocus():
+                self.nav[n].setFocus()
         self.pad.finish()
         if n == LOG:
             self.syncJournal()
 
     def slider(self, key, title, lo, hi, suffix="%"):
         value = label(str(self.s[key]) + suffix, 13, ACC, 600)
-        b = QSlider(Qt.Horizontal)
+        b = Bar()
         b.setRange(lo, hi)
         b.setValue(self.s[key])
 

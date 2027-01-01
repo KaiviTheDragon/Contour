@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QFileDialog, QMenu, QMessageBox, QProgressBar
 
 from contour.ui.canvas import Curve, Pad
 from contour.ui.style import ACC, COLORS, SUB
-from contour.ui.widgets import add, box, btn, card, head, label, note, row
+from contour.ui.widgets import add, box, btn, card, head, label, note, row, tool
 
 
 class CanvasPage:
@@ -20,8 +20,8 @@ class CanvasPage:
         self.tool = btn("Ластик", lambda: self.act("Ластик"))
         tools = row(
             self.tool,
-            btn("↶", lambda: self.act("Отменить")),
-            btn("↷", lambda: self.act("Повторить")),
+            tool(0xE7A7, "Отменить", lambda: self.act("Отменить")),
+            tool(0xE7A6, "Повторить", lambda: self.act("Повторить")),
             1,
             btn("Очистить", lambda: self.act("Очистить")),
         )

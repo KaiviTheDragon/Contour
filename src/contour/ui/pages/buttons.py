@@ -17,7 +17,7 @@ class ButtonsPage:
         edit = QKeySequenceEdit(QKeySequence(self.s[group][i]))
         edit.setMaximumSequenceLength(1)
         edit.setClearButtonEnabled(True)
-        edit.setStyleSheet("QLineEdit{padding:0;border:0;}")
+        edit.setStyleSheet("QLineEdit{padding:4px 8px;}")
         edit.keySequenceChanged.connect(lambda k: self.assign(group, i, k.toString()))
         return edit
 

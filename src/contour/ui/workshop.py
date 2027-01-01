@@ -1,13 +1,21 @@
 """The character being edited: selected part, changes and undo."""
 
+import math
 import time
 
 from PySide6.QtCore import QObject, Signal
 
 from contour.core import editing, posing, skeleton
-from contour.core.figures import BODY, HEAD, handles, view
+from contour.core.figures import BODY, HEAD, handles, scene, view
 
-PLAIN = ("jaw", "lip", "lipMid", *skeleton.SYMMETRIC, *skeleton.EAR_FORMS)  # Forms without a size.
+PLAIN = (
+    "jaw",
+    "lip",
+    "lipMid",
+    *skeleton.SYMMETRIC,
+    *skeleton.EAR_FORMS,
+    *skeleton.EYE_FORMS,
+)  # Forms without a size.
 PLACE = ("x", "y", "size", "roll")
 KEPT = (
     "kind",
@@ -30,6 +38,7 @@ PROPORTIONS = ("muzzle", "ears", "horns", "neck", "tail", "wings")
 class Workshop(QObject):
     changed = Signal()
     chosen = Signal()
+    jumped = Signal(object)  # A large change at once, with the state before it.
 
     def __init__(self, f):
         super().__init__()
@@ -39,7 +48,10 @@ class Workshop(QObject):
         self.stretch = False
         self.whole = True  # A hand or a foot takes the limb along.
         self.history = []
+        self.undone = []  # Steps taken back, until the next change.
         self.last = 0.0
+        self.seen = None  # The character that was shown last.
+        self.held = None  # The state before a drag, while the pen is down.
 
     def change(self, values):
         """Apply settings. Quick changes in a row become one step of undo."""
@@ -48,25 +60,106 @@ class Workshop(QObject):
             return
         now = time.monotonic()
         if any(k in KEPT for k in values):
-            if now - self.last > 0.6:
+            # A drag is one step, however long it takes.
+            if not self.last or not self.held and now - self.last > 0.6:
                 self.history = [*self.history[-99:], {k: self.f[k] for k in KEPT}]
             self.last = now
+            self.undone = []
+        before = dict(self.f)
         self.f.update(values)
         self.check()
         self.changed.emit()
+        if any(before[k] != self.f[k] for k in ("kind", "head", "body")):
+            self.jumped.emit(before)
+
+    def leap(self, values):
+        """Apply a ready pose, look or view. The views show the way to it."""
+        before = dict(self.f)
+        self.last = 0.0
+        self.change(values)
+        self.show_way(before)
+
+    def show_way(self, before):
+        same = all(before[k] == self.f[k] for k in ("kind", "head", "body"))
+        if same and any(before[k] != self.f[k] for k in KEPT):
+            self.jumped.emit(before)
 
     def undo(self):
-        if self.history:
-            self.f.update(self.history.pop())
+        self.step(self.history, self.undone)
+
+    def redo(self):
+        self.step(self.undone, self.history)
+
+    def step(self, source, target):
+        """Go one step back or forward and remember the way to return."""
+        if source:
+            values, before = source.pop(), dict(self.f)
+            target.append({k: self.f[k] for k in values})
+            self.f.update(values)
             self.last = 0.0
             self.check()
             self.changed.emit()
+            self.show_way(before)
+
+    def hold(self):
+        """Begin a drag."""
+        self.last = 0.0
+        self.held = {k: self.f[k] for k in KEPT}, self.history, self.undone
+
+    def drop(self, keep=True):
+        """End a drag, or take it back as if it never happened."""
+        if self.held and not keep:
+            values, self.history, self.undone = self.held
+            self.f.update(values)
+            self.check()
+            self.changed.emit()
+        self.held = None
+        self.last = 0.0
+
+    def fixed(self, name):
+        """Hips and a separate head have nothing to turn around: they turn the model."""
+        return name == "root" or name == "head" and self.f["kind"] == HEAD
+
+    def trim(self, found, name, s):
+        """A point of the surface lights up the swelling on top, not its root inside the body."""
+        if not skeleton.is_form(name):
+            return found
+        return found.tips([s.joints[n] for n in (name, editing.twin(name)) if n in s.joints])
+
+    def reaction(self, name, f):
+        """Return what a part takes along, on the model seen as in f, and does its twin move too.
+
+        Nothing is guessed: the part is pulled a little on a copy, and whatever moved is the answer.
+        """
+        now = scene(self.f)
+        if self.fixed(name):
+            return now, False
+        seen, s = view(f), skeleton.solve(self.f)
+        x, y, _ = seen(s.joints[name])
+        other = editing.twin(name)
+        for way in ((0.04, -0.03), (-0.03, -0.04), (-0.04, 0.03)):  # Some parts do not go every way.
+            to = x + way[0], -y + way[1]
+            g = dict(self.f)
+            g["custom"] = posing.drag(g, seen, name, to, way, self.stretch, self.mirror, self.whole)
+            after = scene(g)
+            found, grown = now.without(after), after.without(now)
+            if grown.solid > found.solid:  # A swelling that is not there yet.
+                found = grown
+            if found or grown:
+                found = self.trim(found or grown, name, s)
+                new = skeleton.solve(g).joints
+                both = other in new and math.dist(new[other], s.joints[other]) > 0.002
+                return found, both
+        return None, False
 
     def moved(self, values):
         """Take a new place on the screen after the canvas has moved."""
         self.f.update(values)
         # Earlier places belong to another position of the canvas.
-        self.history = [{k: v for k, v in step.items() if k not in PLACE} for step in self.history]
+        self.history, self.undone = (
+            [{k: v for k, v in step.items() if k not in PLACE} for step in steps]
+            for steps in (self.history, self.undone)
+        )
         self.changed.emit()
 
     def check(self):
@@ -182,20 +275,16 @@ class Workshop(QObject):
         self.edit(editing.resize(self.f, "muzzle", thickness=value))
 
     def style(self, name):
-        self.last = 0.0
-        self.change(editing.style(self.f, name))
+        self.leap(editing.style(self.f, name))
 
     def preset(self, name):
-        self.last = 0.0
-        self.edit(editing.preset(self.f, name))
+        self.leap({"custom": editing.preset(self.f, name)})
 
     def recall(self, look):
-        self.last = 0.0
-        self.change(editing.recall(self.f, look))
+        self.leap(editing.recall(self.f, look))
 
     def plain(self):
         """Return the character to its usual shape and pose."""
-        self.last = 0.0
         keys = {skeleton.head_key(self.f)} | ({str(self.f["body"])} if self.f["kind"] == BODY else set())
         custom = {k: v for k, v in self.f["custom"].items() if k not in keys}
-        self.change({"custom": custom, **dict.fromkeys(PROPORTIONS, 100)})
+        self.leap({"custom": custom, **dict.fromkeys(PROPORTIONS, 100)})

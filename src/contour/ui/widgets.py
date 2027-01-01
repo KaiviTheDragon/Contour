@@ -1,6 +1,6 @@
 """Small builders for the shared look of all pages."""
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -10,8 +10,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QPushButton,
+    QScrollArea,
     QSlider,
     QVBoxLayout,
+    QWidget,
 )
 
 from contour.ui.style import ACC, INK, SUB
@@ -59,6 +61,30 @@ def btn(t, fn, primary=False):
     return b
 
 
+def tool(code, hint, fn):
+    """Square button with an icon. The hint says what it does."""
+    b = btn("", fn)
+    b.setObjectName("tool")
+    b.setIcon(icon(code, INK))
+    b.setIconSize(QSize(18, 18))
+    b.setToolTip(hint)
+    b.setAccessibleName(hint)
+    return b
+
+
+def scroll(layout):
+    """Put a column into an area that scrolls, so that it never makes the window taller."""
+    inside = QWidget()
+    inside.setObjectName("plain")
+    layout.setContentsMargins(0, 0, 8, 0)
+    inside.setLayout(layout)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    area.setWidget(inside)
+    return area
+
+
 def card(*items):
     f = QFrame()
     f.setObjectName("card")
@@ -70,7 +96,21 @@ def head(t):
     return label(t, 17, INK, 600)
 
 
+class Bar(QSlider):
+    """Slider that leaves the wheel to the page: scrolling must not change settings."""
+
+    def __init__(self):
+        super().__init__(Qt.Horizontal)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class Dropdown(QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QPainter(self)
@@ -90,7 +130,7 @@ def combo(values, index, fn):
 
 def slider(title, start, low, high, suffix, fn):
     value = label(f"{start}{suffix}", 13, ACC, 600)
-    b = QSlider(Qt.Horizontal)
+    b = Bar()
     b.setRange(low, high)
     b.setValue(start)
 

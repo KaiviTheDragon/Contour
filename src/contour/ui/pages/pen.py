@@ -1,6 +1,6 @@
 """Pen response page and the programs it is connected to."""
 
-from PySide6.QtWidgets import QProgressBar
+from PySide6.QtWidgets import QMessageBox, QProgressBar
 
 from contour.config import DEFAULT
 from contour.core.pen_response import LIMITS
@@ -114,6 +114,11 @@ class PenPage:
             self.linkValue.setText("Нет штрихов")
 
     def resetPen(self):
+        answer = QMessageBox.question(
+            self, "Отклик пера", f"Вернуть обычный отклик пера в профиле «{self.name}»?"
+        )
+        if answer != QMessageBox.Yes:
+            return
         for k in LIMITS:
             self.s[k] = DEFAULT[k]
         self.build()

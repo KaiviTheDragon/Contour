@@ -15,7 +15,14 @@ QPushButton:pressed {background:#425468;}
 QPushButton:disabled {color:#5d6879;}
 QPushButton#primary {background:#69e6ca;color:#0c2521;font-weight:650;border:0;padding:10px 17px;}
 QPushButton#primary:hover {background:#93f4dc;}
-QPushButton#nav {border:0;background:transparent;text-align:left;color:#aeb9cb;padding:11px 16px;font-size:15px;}
+QPushButton#tool {padding:8px 10px;}
+QPushButton:focus,QComboBox:focus,QLineEdit:focus {border:1px solid #69e6ca;}
+QPushButton#primary:focus {border:2px solid #e9eef6;padding:8px 15px;}
+QWidget#plain {background:transparent;}
+QKeySequenceEdit {border:0;background:transparent;padding:0;}
+QKeySequenceEdit QLineEdit {min-height:20px;}
+QPushButton#nav {border:0;background:transparent;text-align:left;color:#aeb9cb;padding:9px 16px;font-size:15px;}
+QPushButton#nav:focus {border:1px solid #2f6059;}
 QPushButton#nav:hover {background:#202735;}
 QPushButton#nav:checked {background:#203b3c;color:#79ecd3;font-weight:600;}
 QPushButton#tab:checked {background:#203b3c;border-color:#2f6059;color:#79ecd3;font-weight:600;}
@@ -34,7 +41,8 @@ QToolTip {color:white;background:#273444;padding:5px;}
 QMenu::item {padding:9px 24px;}
 QPlainTextEdit {background:#101620;border:1px solid #292f3c;border-radius:9px;padding:8px;font:12px Consolas;}
 QScrollArea {background:transparent;border:none;}
-QScrollBar:vertical {background:transparent;width:7px;}
-QScrollBar::handle:vertical {background:#374253;border-radius:3px;min-height:35px;}
+QScrollBar:vertical {background:transparent;width:10px;}
+QScrollBar::handle:vertical {background:#374253;border-radius:5px;min-height:35px;}
+QScrollBar::handle:vertical:hover {background:#516074;}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
 """

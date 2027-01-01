@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -272,6 +273,26 @@ if __name__ == "__main__":
     editor.close()
     app.processEvents()
     shop.change({"kind": 1, **choose_body(4, 0)})
+    # Groups of points: choosing one shows its small points, and only them.
+    shop.change({"kind": 0, "head": 1, "yaw": 20})
+    win.zoneChoice.setCurrentIndex(1)
+    assert win.figure["detail"] and win.detailButton.isChecked()
+    win.figureView.resize(600, 600)
+    shown = win.figureView.points.shown(win.figureView.matrix())
+    assert {"lidInL", "lidTopL", "eyeL"} <= set(shown) and "chin" not in shown, shown
+    win.detailButton.click()
+    assert win.figure["zone"] == 0 and win.zoneChoice.currentIndex() == 0
+    # Undo and redo.
+    shop.last = 0
+    shop.change({"head": 2})
+    shop.undo()
+    assert win.figure["head"] == 1 and win.redoButton.isEnabled()
+    shop.redo()
+    assert win.figure["head"] == 2 and not win.redoButton.isEnabled()
+    shop.undo()
+    shop.change({"head": 3})
+    assert not shop.undone
+    shop.change({"kind": 1, **choose_body(4, 0)})
     # Mouth and place of the eyes, from the card and from the panel of the muzzle.
     from contour.ui.parts import MouthPanel
 
@@ -307,12 +328,39 @@ if __name__ == "__main__":
     editor.panel.buttons["add"].click()
     assert shop.part == "x0R" and {"x0R", "x0L"} <= set(handles(win.figure))
     before = handles(win.figure)["x0R"]
+    # Hovering names the part that a press takes, and Esc takes the drag back.
+    for name in ("handR", "tail3"):
+        a = spot(name).toPoint()
+        # QTest would move the real pointer of Windows, which the editor may not notice.
+        place = QPointF(a), QPointF(editor.mapToGlobal(a))
+        app.sendEvent(editor, QMouseEvent(QEvent.MouseMove, *place, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        hover = editor.points.hover
+        editor.grab()
+        kept, steps = win.figure["custom"], len(shop.history)
+        QTest.mousePress(editor, Qt.LeftButton, Qt.NoModifier, a)
+        assert hover and shop.part == hover, (name, hover, shop.part)
+        QTest.mouseMove(editor, a + QPoint(20, 20))
+        QTest.mouseMove(editor, a + QPoint(30, 30))
+        assert win.figure["custom"] != kept
+        editor.grab()
+        QTest.keyClick(editor, Qt.Key_Escape)
+        QTest.mouseMove(editor, a + QPoint(60, 40))
+        QTest.mouseRelease(editor, Qt.LeftButton, Qt.NoModifier, a + QPoint(60, 40))
+        assert win.figure["custom"] == kept and len(shop.history) == steps and editor.isVisible()
+    shade = win.figure["shade"]
+    QTest.keyClick(editor, Qt.Key_Z)
+    assert win.figure["shade"] == (shade + 1) % 4 == editor.shade.currentIndex()
+    QTest.keyClick(editor, Qt.Key_Right)
+    assert win.figure["custom"] != kept
+    shop.undo()
+    shop.choose("x0R")
     drag(spot("x0R"), 40, -30)
     assert handles(win.figure)["x0R"] != before
     editor.panel.depth.setValue(70)
     assert abs(shop.depth() - 70) < 15 and editor.sideView.isVisible()
     # The side view moves the same part.
     side = editor.sideView
+    QTest.qWait(200)  # It follows the main view a little later.
     x, y = handles(from_side(win.figure))["x0R"]
     at = side.matrix().map(QPointF(x, y)).toPoint()
     before = win.figure["custom"]
